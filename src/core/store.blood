@@ -1,0 +1,35 @@
+namespace vision.core
+
+pub service Store {
+    fn record(event: WideEvent)
+    fn recent(limit: u64) -> Vec<WideEvent>
+    fn clear()
+}
+
+pub layer Store.Memory(capacity: u64): Store {
+    let events: std.sync.Shared<std.sync.Mutex<Vec<WideEvent>>> =
+        std.sync.Shared.new_mutex<Vec<WideEvent>>([])
+
+    fn record(event: WideEvent) {
+        std.sync.Shared.with_mutex(events, { mut list =>
+            if list.len() >= capacity && list.len() > 0 {
+                let _ = list.remove(0)
+            }
+            list.push(event)
+        })
+    }
+
+    fn recent(limit: u64) -> Vec<WideEvent> {
+        std.sync.Shared.with_mutex(events, { list =>
+            let len = list.len()
+            let start = if len > limit { len - limit } else { 0 }
+            list.slice(start, len)
+        })
+    }
+
+    fn clear() {
+        std.sync.Shared.with_mutex(events, { mut list =>
+            list.clear()
+        })
+    }
+}

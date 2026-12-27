@@ -1,0 +1,19 @@
+namespace vision.dashboard
+
+pub layer App: http.App needs { vision.core.Store } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Get, "/api/traces", 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id {
+            1 => {
+                let traces = vision.core.Store.recent(100)
+                http.Response.json(200, traces)
+            }
+            _ => http.Response.text(200, "Blood Vision Dashboard (:9500) — connect ui.web WASM here\n")
+        }
+    }
+}

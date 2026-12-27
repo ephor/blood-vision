@@ -1,0 +1,16 @@
+namespace vision.dashboard
+
+// Entry point for the ui.web WASM dashboard (Traces, Logs, Routes, Playground, Queues).
+// Add `ui` and `ui.web` via `blood pkg add` once ready to build the interactive canvas UI.
+pub enum Route {
+    Traces(Option<str>),
+    Logs,
+    Routes,
+    Playground(Option<str>),
+    Queues,
+}
+
+pub struct DashboardState {
+    pub active: Route,
+    pub filter: str,
+}

@@ -1,0 +1,21 @@
+namespace vision.tests
+
+test "Vision.Trace records wide event into Store.Memory" {
+    provide {
+        std.sys.Clock.Live,
+        vision.core.Dev,
+        app.Users.Live,
+        app.Users.Http.App,
+        vision.http.Trace,
+        http.Call.Loopback,
+    } {
+        let created = app.Users.Http.Client.create(app.CreateUser {
+            name: "Ada",
+            email: "ada@example.com",
+        })?
+        assert created.name == "Ada"
+        let traces = vision.core.Store.recent(10)
+        assert traces.len() == 1
+        assert traces[0].status == 201
+    }
+}

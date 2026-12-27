@@ -1,0 +1,16 @@
+namespace vision.core
+
+pub service Exporter {
+    fn export(event: WideEvent)
+}
+
+pub layer Exporter.Noop: Exporter {
+    fn export(_event: WideEvent) {}
+}
+
+pub layer Exporter.Otlp(endpoint: str): Exporter needs { std.sys.Stdio } {
+    fn export(event: WideEvent) {
+        // TODO: POST OTLP/HTTP JSON payload to `endpoint` via pkg/http client
+        std.sys.Stdio.eprintln("[otlp -> ${endpoint}] ${event.method} ${event.path} ${event.status} (${event.duration_ms}ms)")
+    }
+}

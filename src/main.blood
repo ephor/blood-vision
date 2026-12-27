@@ -1,0 +1,43 @@
+namespace app
+
+@derive(std.Json, Eq, Show)
+struct CreateUser { name: str, email: str }
+
+@derive(std.Json, Eq, Show)
+struct User { id: str, name: str, email: str }
+
+@derive(http.Api)
+service Users {
+    @http.post(path: "/users", status: 201)
+    @http.body(input)
+    fn create(input: CreateUser) -> User
+}
+
+layer Users.Live: Users {
+    fn create(input: CreateUser) -> User {
+        User { id: "u_1", name: input.name, email: input.email }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    let cors = vision.http.CorsConfig {
+        allow_origin: "*",
+        allow_methods: "GET, POST, PUT, DELETE, OPTIONS",
+        allow_headers: "Content-Type, Authorization",
+    }
+
+    provide {
+        std.sys.Host,
+        vision.core.Dev,
+        vision.queue.Events.Memory,
+        vision.queue.Cron.Memory,
+        Users.Live,
+        Users.Http.App,
+        vision.http.ErrorHandler,
+        vision.http.Cors(cors),
+        vision.http.Trace,
+    } {
+        std.sys.Stdio.eprintln("Blood Vision API listening on http://localhost:3000")
+        http.serve(3000)?
+    }
+}

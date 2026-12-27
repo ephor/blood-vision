@@ -1,0 +1,22 @@
+namespace vision.http
+
+@derive(std.Json)
+pub struct ErrorBody {
+    pub error: str,
+    pub status: u16,
+}
+
+pub layer ErrorHandler: http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let res = http.App.handle(req)
+        if res.status >= 400 && res.header("content-type") == .None {
+            return http.Response.text(res.status, "{\"error\":\"request_failed\",\"status\":${res.status}}")
+                .with_header("Content-Type", "application/json")
+        }
+        res
+    }
+}

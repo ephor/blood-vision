@@ -1,0 +1,4 @@
+package blood_vision {
+    version: "0.1.0"
+    // Run `blood pkg add http` and paste deps + grants here, then run `blood pkg lock`.
+}
