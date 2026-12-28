@@ -1,0 +1,151 @@
+namespace panel
+
+const SIDE_W: f32 = 340.0
+const SPARKS: u64 = 48
+
+/// Durations of the requests in `rows`, oldest first, without background jobs.
+fn request_rows(rows: Vec<Row>) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for i in 0..rows.len() {
+        let r = rows[rows.len() - 1 - i]
+        if r.method != "JOB" { out.push(r.clone()) }
+    }
+    out
+}
+
+/// The duration that 95 of 100 `rows` stay within.
+pub fn p95(rows: Vec<Row>) -> f64 {
+    let all = [r.duration ?? 0.0 for r in rows]
+    if all.is_empty() { return 0.0 }
+    let at = (all.len() * 95 + 99) / 100 - 1
+    for candidate in all {
+        let below: u64 = 0
+        let same: u64 = 0
+        for x in all { if x < candidate { below += 1 } else if x == candidate { same += 1 } }
+        if below <= at && at < below + same { return candidate }
+    }
+    0.0
+}
+
+/// One bar of a small chart, `share` of its height tall.
+struct Bar { share: f32, color: ui.Color }
+
+fn spark(p: Look, mut v: ui.View<Msg>, bars: Vec<Bar>, w: f32) {
+    v.canvas_static("spark", ui.Size { w, h: 40.0 }) { mut c =>
+        let step = w / SPARKS.to_f32()
+        c.line(at(0.0, 39.0), at(w, 39.0), ui.canvas.StrokeStyle { width: 1.0, ink: p.line })
+        for i in 0..bars.len() {
+            let x = w - (bars.len() - i).to_f32() * step + step / 2.0
+            c.line(at(x, 38.0), at(x, 38.0 - std.num.max<f32>(bars[i].share * 34.0, 2.0)), ui.canvas.StrokeStyle { width: step * 0.6, ink: bars[i].color })
+        }
+    }
+}
+
+/// The newest `values` against the largest of them, and at least against `least`.
+fn bars(values: Vec<f64>, least: f64, color: ui.Color) -> Vec<Bar> {
+    let from = if values.len() > SPARKS { values.len() - SPARKS } else { 0 }
+    let top = least
+    for i in from..values.len() { top = std.num.max<f64>(top, values[i]) }
+    [Bar { share: (values[i] / top).to_f32(), color } for i in from..values.len()]
+}
+
+fn failure_bars(p: Look, rows: Vec<Row>) -> Vec<Bar> {
+    let from = if rows.len() > SPARKS { rows.len() - SPARKS } else { 0 }
+    let out: Vec<Bar> = []
+    for i in from..rows.len() {
+        let failed = (rows[i].status_code ?? 0) >= 400
+        out.push(if failed { Bar { share: 1.0, color: p.red } } else { Bar { share: 0.06, color: p.line } })
+    }
+    out
+}
+
+fn figure(p: Look, mut v: ui.View<Msg>, key: str, label: str, value: str, chart: Vec<Bar>) {
+    v.row(key, ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 14.0) }) { mut v =>
+        v.col("text", ui.Box { gap: 4.0 }) { mut v =>
+            caption(p, mut v, "label", label)
+            words(mut v, "value", value, 21.0, ui.FACE_SEMIBOLD, p.ink)
+        }
+        let w: f32 = if v.width() < 480.0 { 84.0 } else { 168.0 }
+        spark(p, mut v, chart, w)
+    }
+}
+
+pub fn megabytes(bytes: u64) -> str { "${bytes / 1_048_576} MB" }
+
+fn percent(value: f64) -> str {
+    let tenths = (value * 10.0 + 0.5).to_u64()
+    if tenths >= 100 { "${tenths / 10}%" } else { "${tenths / 10}.${tenths % 10}%" }
+}
+
+fn resources(p: Look, m: Model, mut v: ui.View<Msg>) {
+    if m.samples.is_empty() { return }
+    let now = m.samples[m.samples.len() - 1].clone()
+    v.spacer("gap", .Fill, pt(12.0))
+    heading(p, mut v, "resources-title", "Resources")
+    panel(p, mut v, "resources", 0.0, 0.0) { mut v =>
+        figure(p, mut v, "cpu", "CPU, of one core", percent(now.cpu_percent), bars([s.cpu_percent for s in m.samples], 10.0, p.blue))
+        rule(p, mut v, "r")
+        figure(p, mut v, "memory", "Memory", megabytes(now.rss_bytes), bars([s.rss_bytes.to_f64() for s in m.samples], 1.0, p.violet))
+    }
+}
+
+fn health(p: Look, m: Model, mut v: ui.View<Msg>) {
+    let rows = request_rows(m.latest)
+    let failed: u64 = 0
+    for r in rows { if (r.status_code ?? 0) >= 400 { failed += 1 } }
+    section(p, mut v, "health-title", "Requests", "Traces", Page.Traces)
+    panel(p, mut v, "health", 0.0, 0.0) { mut v =>
+        figure(p, mut v, "p95", "p95 duration", if rows.is_empty() { "-" } else { millis(p95(rows)) }, bars([r.duration ?? 0.0 for r in rows], 0.001, p.green))
+        rule(p, mut v, "r")
+        figure(p, mut v, "errors", "Errors", "$failed of ${rows.len()}", failure_bars(p, rows))
+    }
+}
+
+fn duration_cell(p: Look, mut v: ui.View<Msg>, ms: f64, top: f64, w: f32) {
+    v.col("duration", ui.Box { w: pt(w), gap: 3.0 }) { mut v =>
+        cell(mut v, "ms", millis(ms), .Fill, ui.FACE_TABULAR_MONO, p.ink)
+        let st = v.style(ui.Style { bg: .Some(p.dim), radius: 1.0 })
+        v.rect("bar", ui.Box { w: pt(std.num.max<f32>((ms / top).to_f32() * 60.0, 2.0)), h: pt(2.0), style: st })
+    }
+}
+
+fn latest(p: Look, m: Model, mut v: ui.View<Msg>) {
+    let count = std.num.min<u64>(m.latest.len(), 8)
+    let top: f64 = 0.001
+    for i in 0..count { top = std.num.max<f64>(top, m.latest[i].duration ?? 0.0) }
+    section(p, mut v, "latest-title", "Recent traces", "All traces", Page.Traces)
+    let one = slim(mut v)
+    let names: Vec<str> = if one { ["Status", "Request", "Duration"] } else { ["Status", "Time", "Request", "Spans", "Duration"] }
+    let widths: Vec<f32> = if one { [44.0, 0.0, 64.0] } else { [44.0, 72.0, 0.0, 48.0, 84.0] }
+    table(p, mut v, "latest", names, widths) { mut v =>
+        if count == 0 { empty(p, mut v, "No traces yet. Send a request from the API page.") }
+        for i in 0..count {
+            let t = m.latest[i]
+            table_row(p, mut v, i, .Some(Msg.OpenTrace { id: t.trace_id.clone() })) { mut v =>
+                code_chip(p, mut v, (t.status_code ?? 0).to_u64())
+                if !one { cell(mut v, "at", clock(t.timestamp, m.tz_minutes), pt(72.0), ui.FACE_TABULAR_MONO, p.dim) }
+                v.row("request", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    icon(mut v, "i", if t.method != "JOB" { Icon.Globe } else if t.path.starts_with("cron/") { Icon.Cron } else { Icon.PubSub }, method_ink(p, t.method))
+                    cell(mut v, "path", "${t.method} ${t.path}", .Fill, ui.FACE_MONO, p.ink)
+                }
+                if !one { cell(mut v, "spans", "${t.span_count}", pt(48.0), ui.FACE_TABULAR_MONO, p.dim) }
+                duration_cell(p, mut v, t.duration ?? 0.0, top, if one { 64.0 } else { 84.0 })
+            }
+        }
+    }
+}
+
+fn overview_page(p: Look, m: Model, mut v: ui.View<Msg>) {
+    let wide = v.width() >= 1700.0
+    let room = v.width() - nav_width(mut v) - 1.0 - 48.0 - 58.0 - (if wide { SIDE_W + 28.0 } else { 0.0 })
+    v.row("columns", ui.Box { gap: 28.0 }) { mut v =>
+        v.col("main", ui.Box { gap: 12.0 }) { mut v =>
+            section(p, mut v, "map-title", "Architecture", "API", Page.Api)
+            architecture(p, m, mut v, room)
+            v.spacer("gap", .Fill, pt(12.0))
+            if !wide { health(p, m, mut v); resources(p, m, mut v); v.spacer("gap2", .Fill, pt(12.0)) }
+            latest(p, m, mut v)
+        }
+        if wide { v.col("side", ui.Box { w: pt(SIDE_W), gap: 12.0 }) { mut v => health(p, m, mut v); resources(p, m, mut v) } }
+    }
+}

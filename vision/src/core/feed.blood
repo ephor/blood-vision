@@ -1,0 +1,56 @@
+namespace vision.core
+
+pub const FEED_TOPIC: str = "vision"
+
+const MAX_WAITING: u64 = 1000
+
+pub struct FeedEvent { pub kind: str, pub json: str }
+
+/// Live updates on their way to open dashboards.
+pub shareable service Feed {
+    fn publish(kind: str, json: str)
+    /// Everything published since the last call, oldest first.
+    fn take() -> Vec<FeedEvent>
+}
+
+pub layer Feed.None: Feed {
+    fn publish(_kind: str, _json: str) {}
+    fn take() -> Vec<FeedEvent> { [] }
+}
+
+/// Keeps a bounded backlog; once it is full, new events are dropped until the next `take`.
+pub layer Feed.Memory: Feed {
+    let waiting: std.sync.Shared<std.sync.Mutex<Vec<FeedEvent>>> = std.sync.Shared.new_mutex<Vec<FeedEvent>>([])
+
+    fn publish(kind: str, json: str) {
+        std.sync.Shared.with_mutex(waiting, { mut list =>
+            if list.len() < MAX_WAITING { list.push(FeedEvent { kind: kind.clone(), json: json.clone() }) }
+        })
+    }
+
+    fn take() -> Vec<FeedEvent> {
+        std.sync.Shared.with_mutex(waiting, { mut list => std.mem.take(mut list) })
+    }
+}
+
+/// Passes waiting events on to the subscribers of `FEED_TOPIC`.
+pub fn forward_feed() needs { Feed, http.SseHub } {
+    for event in Feed.take() {
+        let _ = http.SseHub.publish(FEED_TOPIC, http.SseFrame { event: event.kind.clone(), data: event.json.clone() })
+    }
+}
+
+/// Stores, exports and broadcasts one finished trace with its secrets masked.
+pub fn record_trace(found: Trace) needs { Settings, Store, Exporter, Feed } {
+    let trace = found.redacted(Settings.secrets())
+    Store.add_trace(trace)
+    Exporter.export(trace)
+    Feed.publish("trace.new", std.json.encode(trace.to_wide_event()))
+}
+
+/// Stores and broadcasts one log line with its secrets masked.
+pub fn record_log(found: LogEntry) needs { Settings, Store, Feed } {
+    let entry = found.redacted(Settings.secrets())
+    Store.add_log(entry)
+    Feed.publish("log.entry", std.json.encode(entry))
+}

@@ -1,0 +1,73 @@
+namespace vision.tests
+
+test "the dashboard serves its page, API and stream" {
+    provide {
+        Core, vision.queue.Events.Memory, vision.queue.Cron.Memory, http.SseHub.None, std.sys.SystemProcess,
+        vision.dashboard.Api.Live("http://localhost:3000"), vision.dashboard.Api.Http.App, vision.dashboard.Site,
+    } {
+        vision.core.register_api(Users.Http.contract(), [])
+        vision.core.Store.add_trace(vision.core.Trace {
+            id: "abc", timestamp: 1, method: "GET", path: "/hello", status_code: .Some(200),
+        })
+        let page = http.call_exchange(http.TestReq.get("/"))
+        assert page.status == 200 && page.header("Content-Encoding") == .Some("gzip")
+        let module = http.call_exchange(http.TestReq.get("/ui/surface.wasm"))
+        assert module.status == 200 && module.header("Content-Type") == .Some("application/wasm")
+        assert http.call_exchange(http.TestReq.get("/ui/package.blood")).status == 404
+        let status = http.call_exchange(http.TestReq.get("/api/status")).json<vision.dashboard.Status>()?
+        assert status.api_url == "http://localhost:3000"
+        let hits = http.call_exchange(http.TestReq.get("/api/traces?path=hell&status=200"))
+        assert hits.json<Vec<vision.core.WideEvent>>()?.len() == 1
+        let misses = http.call_exchange(http.TestReq.get("/api/traces?status=500"))
+        assert misses.json<Vec<vision.core.WideEvent>>()?.is_empty()
+        assert http.call_exchange(http.TestReq.get("/api/traces/abc")).status == 200
+        assert http.call_exchange(http.TestReq.get("/api/traces/nope")).status == 404
+        assert http.call_exchange(http.TestReq.get("/api/routes")).body_text()?.contains("\"/users\"")
+        let input = vision.core.Registry.routes()[0].params[0].clone()
+        assert input.location == "body" && input.required && input.type_name.contains("CreateUser")
+        assert http.call_exchange(http.TestReq.get("/api/queues")).status == 200
+        assert http.call_exchange(http.TestReq.get("/api/resources")).status == 200
+        assert http.call_exchange(http.TestReq.delete("/api/traces")).status == 204
+        assert vision.core.Store.trace("abc") is .None
+        // Without a hub there is nothing to stream from.
+        assert http.call_exchange(http.TestReq.get("/api/stream")).status == 503
+    }
+}
+
+test "a finished trace is published to open dashboards" {
+    let conn = http.ConnId { slot: 0, gen: 1 }
+    provide { Core, http.SseHub.Memory(http.SseHubConfig {}) } {
+        provide { vision.core.Feed.Memory } {
+            assert http.SseHub.subscribe(conn, vision.core.FEED_TOPIC)
+            vision.core.record_trace(vision.core.Trace { id: "abc", timestamp: 1, method: "GET", path: "/live" })
+            vision.core.forward_feed()
+            let sent = http.SseHub.drain_pending()
+            assert sent.len() == 1 && sent[0].frame.event == "trace.new"
+            assert sent[0].frame.data.contains("\"traceId\":\"abc\"")
+        }
+    }
+}
+
+test "mounted services are listed under their own names" {
+    provide { vision.core.Registry.Memory } {
+        vision.core.register_api(Mounted.Http.contract(), [Users.Http.contract()])
+        let found = ["${r.service} ${r.path}" for r in vision.core.Registry.routes()]
+        assert found == ["Mounted /status", "Users /v1/users"]
+    }
+}
+
+test "an event emitted by a mounted service names the full route" {
+    provide {
+        Core, vision.queue.Events.Memory, Users.Live, Mounted.Live, Mounted.Http.App, vision.http.Trace,
+    } {
+        let res = http.call_req(http.TestReq.post("/v1/users").body_json(r#"{"name":"Ada","email":"a@b.co"}"#))
+        assert res.status == 201
+        assert vision.queue.Events.stats()[0].sources == ["POST /v1/users"]
+    }
+}
+
+test "the answer of ps is read as CPU share and bytes" {
+    let used = vision.dashboard.parse_usage("  0.4  10240\n") ?? fail std.NotFound {}
+    assert used.cpu_percent == 0.4 && used.rss_bytes == 10_485_760
+    assert vision.dashboard.parse_usage("ps: not found") is .None
+}

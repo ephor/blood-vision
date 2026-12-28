@@ -1,0 +1,52 @@
+namespace vision.dashboard
+
+pub const DEFAULT_PORT: u16 = 9500
+const STREAM_ROUTE: u32 = 0x7fff_0010
+const ASSET_ROUTE: u32 = 0x7fff_0020
+
+/// Where `vision.serve` puts the dashboard: `VISION_PORT`, or `DEFAULT_PORT`.
+pub fn port() -> u16 needs { std.sys.Env } { vision.env_port("VISION_PORT", DEFAULT_PORT) }
+
+/// The interface and its live stream, in front of an `http.App` that answers `/api`.
+pub layer Site: http.Exchange needs { http.App, http.SseHub } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        b.add(.Get, "/", ASSET_ROUTE)?
+        for i in 1..ASSETS.len() { b.add(.Get, "/ui/${ASSETS[i].file}", ASSET_ROUTE + i.to_u32())? }
+        b.add_stream(.Get, "/api/stream", STREAM_ROUTE)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let route = req.route_id()
+        if route >= ASSET_ROUTE && route != http.NO_ROUTE {
+            return .Reply(asset((route - ASSET_ROUTE).to_u64()))
+        }
+        if route != STREAM_ROUTE { return .Reply(http.App.handle(mut req)) }
+        if !http.SseHub.subscribe(meta.conn_id, vision.core.FEED_TOPIC) {
+            return .Reply(http.Response.error_json(503, "stream_unavailable", "too many open streams"))
+        }
+        .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: 15_000 } }
+    }
+}
+
+/// Serves the dashboard on loopback until the task scope around it is cancelled. `api_url` is
+/// the application's own address, and `ingest_token` guards `POST /_vision/ingest`.
+pub fn serve(port: u16, api_url: str, ingest_token: str) needs {
+    vision.core.Settings, vision.core.Store, vision.core.Registry, vision.core.Exporter, vision.core.Feed,
+    vision.queue.Events, vision.queue.Cron, std.tasks.Tasks,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process,
+} fails { std.sys.IoError, http.RouteConflict } {
+    provide {
+        Api.Live(api_url.clone()), Api.Http.App, vision.http.Ingest(ingest_token.clone()), Site,
+        http.SseHub.Memory(http.SseHubConfig {}), http.Ticker.None, http.WorkerLane.None, http.PipeLane.None,
+    } {
+        let _ = all { http.serve_exchange(port)?, follow_feed() }
+    }
+}
+
+fn follow_feed() needs { vision.core.Feed, http.SseHub, std.tasks.Tasks } {
+    loop {
+        vision.core.forward_feed()
+        if (try std.tasks.sleep(std.time.millis(200))).is_err() { return }
+    }
+}

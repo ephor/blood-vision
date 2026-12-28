@@ -1,0 +1,460 @@
+namespace panel
+
+pub const TAG_STATUS: u32 = 1
+pub const TAG_TRACES: u32 = 2
+pub const TAG_TRACE: u32 = 3
+pub const TAG_LOGS: u32 = 4
+pub const TAG_ROUTES: u32 = 5
+pub const TAG_QUEUES: u32 = 6
+pub const TAG_CALL: u32 = 7
+pub const TAG_CLEARED: u32 = 8
+pub const TAG_FEED: u32 = 9
+pub const TAG_RECENT: u32 = 10
+pub const TAG_LATEST: u32 = 11
+/// Not a fetch: tells the page which theme to use, in `url`.
+pub const TAG_THEME: u32 = 12
+pub const TAG_RESOURCES: u32 = 13
+/// Not an answer: the page says that some seconds have passed.
+pub const TAG_TICK: u32 = 14
+/// Not a fetch: the page opens its text editor on `body` and answers with the edited text.
+pub const TAG_EDIT: u32 = 15
+pub const TAG_CALLS: u32 = 16
+
+@derive(Copy, Eq)
+pub enum Page { Overview, Api, Traces, Logs, PubSub, Cron }
+
+pub const PAGES: [Page; 6] = [Page.Overview, Page.Api, Page.Traces, Page.Logs, Page.PubSub, Page.Cron]
+pub const PAGE_NAMES: [str; 6] = ["Overview", "API", "Traces", "Logs", "Pub/Sub", "Cron Jobs"]
+pub const THEMES: [str; 2] = ["Dark", "Light"]
+pub const LEVELS: [str; 5] = ["all", "debug", "info", "warn", "error"]
+pub const METHODS: [str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"]
+
+pub enum Msg {
+    Goto { page: u64 }
+    Back
+    Theme { index: u64 }
+    OpenTrace { id: str }
+    PickSpan { index: u64 }
+    PathFilter { value: str }
+    StatusFilter { value: str }
+    Search { value: str }
+    Level { index: u64 }
+    ClearTraces
+    ClearLogs
+    FindRoute { value: str }
+    PickRoute { index: u64 }
+    CustomRoute
+    Method { index: u64 }
+    CallPath { value: str }
+    Param { index: u64, value: str }
+    Token { value: str }
+    CallBody { value: str }
+    EditBody
+    Send
+}
+
+@derive(std.Json)
+pub struct Header { pub name: str, pub value: str }
+
+/// A fetch for the browser to make. A later request with the same tag replaces an earlier one.
+@derive(std.Json)
+pub struct Request {
+    @std.Json(rename_all: "camelCase") pub tag: u32,
+    pub method: str,
+    pub url: str,
+    pub body: str = "",
+    pub content_type: str = "application/json",
+    pub headers: Vec<Header> = [],
+}
+
+@derive(std.Json)
+pub struct Status { @std.Json(rename_all: "camelCase") pub name: str = "Blood Vision", pub api_url: str = "" }
+
+@derive(std.Json)
+pub struct Row {
+    @std.Json(rename_all: "camelCase") pub trace_id: str,
+    pub timestamp: u64,
+    pub method: str,
+    pub path: str,
+    pub status_code: Option<u16> = .None,
+    pub duration: Option<f64> = .None,
+    pub span_count: u64 = 0,
+    pub log_count: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct Log {
+    @std.Json(rename_all: "camelCase") pub id: str,
+    pub timestamp: u64,
+    pub level: str,
+    pub message: str,
+    pub trace_id: Option<str> = .None,
+    pub span_id: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct Span {
+    @std.Json(rename_all: "camelCase") pub id: str,
+    pub parent_id: Option<str> = .None,
+    pub name: str,
+    pub start_time: u64,
+    pub duration: Option<f64> = .None,
+    pub attributes: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json)
+pub struct Trace {
+    @std.Json(rename_all: "camelCase") pub id: str,
+    pub timestamp: u64,
+    pub method: str,
+    pub path: str,
+    pub status_code: Option<u16> = .None,
+    pub duration: Option<f64> = .None,
+    pub spans: Vec<Span> = [],
+    pub logs: Vec<Log> = [],
+    pub metadata: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json)
+pub struct Param {
+    @std.Json(rename_all: "camelCase") pub name: str,
+    pub location: str,
+    pub type_name: str = "",
+    pub required: bool = false,
+}
+
+@derive(std.Json)
+pub struct Route {
+    @std.Json(rename_all: "camelCase") pub method: str,
+    pub path: str,
+    pub handler: str = "",
+    pub service: str = "",
+    pub summary: str = "",
+    pub params: Vec<Param> = [],
+    pub response_type: str = "",
+}
+
+/// What is typed for one endpoint; it survives a visit to another.
+pub struct Draft {
+    pub route: Route
+    pub custom: bool = false
+    pub values: Vec<str> = []
+    pub body: str = ""
+    pub status: u32 = 0
+    pub ms: f32 = 0.0
+    pub answer: Vec<str> = []
+    pub recent: Vec<Row> = []
+}
+
+@derive(std.Json)
+pub struct Topic {
+    @std.Json(rename_all: "camelCase") pub topic: str,
+    pub pending: u64 = 0,
+    pub completed: u64 = 0,
+    pub failed: u64 = 0,
+    pub last_error: Option<str> = .None,
+    pub sources: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct Job {
+    @std.Json(rename_all: "camelCase") pub name: str,
+    pub schedule: str = "",
+    pub next_run: Option<u64> = .None,
+    pub last_run: Option<u64> = .None,
+    pub total_runs: u64 = 0,
+    pub failed_runs: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct Queues { pub events: Vec<Topic> = [], pub cron: Vec<Job> = [] }
+
+/// `service.action` seen inside a service, an event or a cron job, as `kind` says.
+@derive(std.Json)
+pub struct Call { pub kind: str, pub caller: str, pub service: str, pub action: str }
+
+@derive(std.Json)
+pub struct Resources { @std.Json(rename_all: "camelCase") pub cpu_percent: f64 = 0.0, pub rss_bytes: u64 = 0 }
+
+/// The readings the overview draws, oldest first.
+pub const SAMPLES: u64 = 48
+
+pub struct Model {
+    pub page: u64 = 0
+    /// In a narrow window the API and Traces pages show either their list or what is open in it.
+    pub opened: bool = false
+    pub samples: Vec<Resources> = []
+    pub dark: bool = true
+    pub live: bool = false
+    pub error: str = ""
+    pub tz_minutes: i32 = 0
+    pub outbox: Vec<Request> = []
+    pub status: Status = Status {}
+    pub traces: Vec<Row> = []
+    pub latest: Vec<Row> = []
+    pub trace: Option<Trace> = .None
+    pub detail: Vec<str> = []
+    pub span: u64 = 0
+    pub attributes: Vec<str> = []
+    pub logs: Vec<Log> = []
+    pub routes: Vec<Route> = []
+    pub queues: Queues = Queues {}
+    pub calls: Vec<Call> = []
+    pub path_filter: str = ""
+    pub status_filter: str = ""
+    pub search: str = ""
+    pub level: u64 = 0
+    pub find_route: str = ""
+    pub draft: Option<Draft> = .None
+    pub drafts: Vec<Draft> = []
+    pub token: str = ""
+    pub sending: bool = false
+    pub call_error: str = ""
+}
+
+pub fn Model.ask(mut m: Model, tag: u32, method: str, url: str) {
+    m.outbox.push(Request { tag, method: method.clone(), url: url.clone() })
+}
+
+fn query(value: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, value.trim())
+    out
+}
+
+pub fn page_index(page: Page) -> u64 {
+    for i in 0..PAGES.len() { if PAGES[i] == page { return i } }
+    0
+}
+
+/// Requests what the open page shows.
+pub fn Model.reload(mut m: Model) {
+    match PAGES[m.page] {
+        Page.Overview => {
+            m.ask(TAG_LATEST, "GET", "/api/traces?limit=200")
+            m.ask(TAG_ROUTES, "GET", "/api/routes")
+            m.ask(TAG_QUEUES, "GET", "/api/queues")
+            m.ask(TAG_CALLS, "GET", "/api/calls")
+            if m.samples.is_empty() { m.ask(TAG_RESOURCES, "GET", "/api/resources") }
+        }
+        Page.Traces => m.ask(TAG_TRACES, "GET", "/api/traces?path=${query(m.path_filter)}${status_query(m.status_filter)}")
+        Page.Logs => {
+            let level = if m.level == 0 { "" } else { "&level=${LEVELS[m.level]}" }
+            m.ask(TAG_LOGS, "GET", "/api/logs?search=${query(m.search)}$level")
+        }
+        Page.Api => {
+            m.ask(TAG_ROUTES, "GET", "/api/routes")
+            m.ask_recent()
+        }
+        Page.PubSub | Page.Cron => m.ask(TAG_QUEUES, "GET", "/api/queues")
+    }
+}
+
+fn status_query(text: str) -> str {
+    let code = std.num.parse_u64(text.trim()) catch { _ => return "" }
+    "&status=$code"
+}
+
+fn read<T: std.Json>(mut m: Model, body: str) -> Option<T> {
+    let found = std.json.decode<T>(body) catch { _ => {
+        m.error = "The dashboard server sent an answer this page cannot read."
+        return .None
+    } }
+    .Some(found)
+}
+
+pub fn Model.arrived(mut m: Model, tag: u32, status: u32, elapsed_ms: f32, body: str) {
+    if tag == TAG_CALL {
+        if !m.sending { return }
+        m.sending = false
+        if m.draft is .Some(found) {
+            let d = found.clone()
+            d.status = status
+            d.ms = elapsed_ms
+            d.answer = pretty_text(body)
+            m.draft = .Some(move d)
+        }
+        m.ask_recent()
+        return
+    }
+    if tag == TAG_FEED { m.feed(body); return }
+    if tag == TAG_TICK {
+        if PAGES[m.page] == Page.Overview { m.ask(TAG_RESOURCES, "GET", "/api/resources") }
+        return
+    }
+    if tag == TAG_EDIT { m.edit_draft({ mut d => d.body = body.clone() }); return }
+    if status < 200 || status >= 300 {
+        m.error = if status == 0 { "The dashboard server does not answer." } else { "The dashboard server answered $status." }
+        return
+    }
+    m.error = ""
+    if tag == TAG_STATUS { if read<Status>(mut m, body) is .Some(x) { m.status = x } }
+    if tag == TAG_TRACES { if read<Vec<Row>>(mut m, body) is .Some(x) { m.traces = x } }
+    if tag == TAG_LATEST { if read<Vec<Row>>(mut m, body) is .Some(x) { m.latest = x } }
+    if tag == TAG_LOGS { if read<Vec<Log>>(mut m, body) is .Some(x) { m.logs = x } }
+    if tag == TAG_ROUTES { if read<Vec<Route>>(mut m, body) is .Some(x) { m.routes_arrived(x) } }
+    if tag == TAG_RECENT { if read<Vec<Row>>(mut m, body) is .Some(x) { m.recent_arrived(x) } }
+    if tag == TAG_QUEUES { if read<Queues>(mut m, body) is .Some(x) { m.queues = x } }
+    if tag == TAG_CALLS { if read<Vec<Call>>(mut m, body) is .Some(x) { m.calls = x } }
+    if tag == TAG_TRACE { if read<Trace>(mut m, body) is .Some(x) { m.show(x) } }
+    if tag == TAG_RESOURCES { if read<Resources>(mut m, body) is .Some(x) { m.sampled(x) } }
+    if tag == TAG_CLEARED { m.reload() }
+}
+
+fn Model.sampled(mut m: Model, r: Resources) {
+    if r.rss_bytes == 0 { return }
+    m.samples.push(r.clone())
+    if m.samples.len() > SAMPLES { m.samples.drop_front(1) }
+}
+
+/// The log lines of one span, in the order they were written.
+pub struct LogGroup { pub name: str, pub logs: Vec<Log> }
+
+/// The logs of `t` under the spans that wrote them; lines of no known span come last.
+pub fn log_groups(t: Trace) -> Vec<LogGroup> {
+    let out: Vec<LogGroup> = []
+    let rest = t.logs.clone()
+    for s in t.spans {
+        let own = [l.clone() for l in rest if l.span_id == .Some(s.id.clone())]
+        if own.is_empty() { continue }
+        rest = [l.clone() for l in rest if l.span_id != .Some(s.id.clone())]
+        out.push(LogGroup { name: s.name.clone(), logs: move own })
+    }
+    if !rest.is_empty() { out.push(LogGroup { name: "no span", logs: move rest }) }
+    out
+}
+
+/// The trace of the request that queued this job, empty for anything else.
+pub fn caused_by(t: Trace) -> str {
+    let id = (t.metadata ?? std.json.Value.Null).get("causedBy") ?? std.json.Value.Null
+    if id is .Str { value } { value.clone() } else { "" }
+}
+
+fn Model.show(mut m: Model, t: Trace) {
+    m.detail = pretty(t.metadata ?? std.json.Value.Null)
+    m.trace = .Some(t.clone())
+    m.pick_span(0)
+}
+
+fn Model.pick_span(mut m: Model, index: u64) {
+    m.span = index
+    m.attributes = []
+    if m.trace is .Some(t) {
+        if index < t.spans.len() {
+            m.attributes = match t.spans[index].attributes ?? std.json.Value.Null {
+                .Null => []
+                value => pretty(value)
+            }
+        }
+    }
+}
+
+fn Model.feed(mut m: Model, event: str) {
+    let page = PAGES[m.page]
+    if event == "log.entry" {
+        if page == Page.Logs { m.reload() }
+        return
+    }
+    if page == Page.Api { m.ask_recent() } else if page != Page.Logs { m.reload() }
+}
+
+fn Model.routes_arrived(mut m: Model, routes: Vec<Route>) {
+    m.routes = routes.clone()
+    if m.draft is .None && !m.routes.is_empty() { m.pick_route(0) }
+}
+
+/// Asks for the latest traces of the open endpoint.
+fn Model.ask_recent(mut m: Model) {
+    let found = m.draft ?? return
+    let fixed = found.route.path.split("{")[0].clone()
+    m.ask(TAG_RECENT, "GET", "/api/traces?limit=50&method=${found.route.method}&path=${query(fixed)}")
+}
+
+fn Model.recent_arrived(mut m: Model, rows: Vec<Row>) {
+    let found = m.draft ?? return
+    let d = found.clone()
+    d.recent = [r.clone() for r in rows if r.method == d.route.method && path_matches(d.route.path, r.path)]
+    m.draft = .Some(move d)
+}
+
+fn Model.store_draft(mut m: Model) {
+    let found = m.draft ?? return
+    let kept = [d.clone() for d in m.drafts if !same_endpoint(d, found)]
+    kept.push(found.clone())
+    m.drafts = move kept
+}
+
+fn same_endpoint(a: Draft, b: Draft) -> bool {
+    if a.custom || b.custom { return a.custom && b.custom }
+    a.route.method == b.route.method && a.route.path == b.route.path && a.route.service == b.route.service
+}
+
+fn Model.open_draft(mut m: Model, fresh: Draft) {
+    m.store_draft()
+    let next = fresh.clone()
+    for d in m.drafts { if same_endpoint(d, fresh) { next = d.clone() } }
+    m.draft = .Some(move next)
+    m.sending = false
+    m.call_error = ""
+    m.ask_recent()
+}
+
+pub fn Model.pick_route(mut m: Model, index: u64) {
+    if index >= m.routes.len() { return }
+    let route = m.routes[index].clone()
+    route.params = route_params(route)
+    let values = ["" for _ in route.params]
+    m.open_draft(Draft { route: move route, values: move values })
+}
+
+fn Model.edit_draft(mut m: Model, change: |mut Draft| -> ()) {
+    let found = m.draft ?? return
+    let d = found.clone()
+    change(mut d)
+    m.draft = .Some(move d)
+}
+
+fn Model.send(mut m: Model) {
+    let d = m.draft ?? return
+    let request = try build_request(d, m.status.api_url, m.token)
+    match request {
+        .Ok { value } => { m.call_error = ""; m.sending = true; m.outbox.push(value.clone()) }
+        .Err { error } => m.call_error = "Fill in ${error.name}."
+    }
+}
+
+pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        Msg.Goto { page } => { m.page = page; m.opened = false; m.reload() }
+        Msg.Back => m.opened = false
+        Msg.Theme { index } => {
+            m.dark = index == 0
+            m.ask(TAG_THEME, "GET", if m.dark { "dark" } else { "light" })
+        }
+        Msg.OpenTrace { id } => {
+            if PAGES[m.page] != Page.Traces { m.page = page_index(Page.Traces); m.path_filter = ""; m.status_filter = ""; m.reload() }
+            m.opened = true
+            m.ask(TAG_TRACE, "GET", "/api/traces/${query(id)}")
+        }
+        Msg.PickSpan { index } => m.pick_span(index)
+        Msg.PathFilter { value } => { m.path_filter = value; m.reload() }
+        Msg.StatusFilter { value } => { m.status_filter = value; m.reload() }
+        Msg.Search { value } => { m.search = value; m.reload() }
+        Msg.Level { index } => { m.level = index; m.reload() }
+        Msg.ClearTraces => { m.opened = false; m.trace = .None; m.ask(TAG_CLEARED, "DELETE", "/api/traces") }
+        Msg.ClearLogs => m.ask(TAG_CLEARED, "DELETE", "/api/logs")
+        Msg.FindRoute { value } => m.find_route = value
+        Msg.PickRoute { index } => { m.pick_route(index); m.opened = true }
+        Msg.CustomRoute => { m.open_draft(Draft { route: Route { method: "GET", path: "/" }, custom: true }); m.opened = true }
+        Msg.Method { index } => m.edit_draft({ mut d => d.route.method = METHODS[index].clone() })
+        Msg.CallPath { value } => m.edit_draft({ mut d => d.route.path = value.clone() })
+        Msg.Param { index, value } => m.edit_draft({ mut d => d.values[index] = value.clone() })
+        Msg.Token { value } => m.token = value
+        Msg.CallBody { value } => m.edit_draft({ mut d => d.body = value.clone() })
+        Msg.EditBody => {
+            if m.draft is .Some(d) { m.outbox.push(Request { tag: TAG_EDIT, method: "GET", url: "", body: d.body.clone() }) }
+        }
+        Msg.Send => m.send()
+    }
+    cmds
+}

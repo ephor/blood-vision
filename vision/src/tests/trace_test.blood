@@ -1,0 +1,142 @@
+namespace vision.tests
+
+bundle Core = { std.sys.Clock.Test, std.sys.Random.Fixed, vision.core.Dev, vision.core.Feed.None }
+
+fn all_traces() -> Vec<vision.core.Trace> needs { vision.core.Store } {
+    vision.core.Store.traces(vision.core.TraceFilter {})
+}
+
+fn ids_of(filter: vision.core.TraceFilter) -> Vec<str> needs { vision.core.Store } {
+    [t.id.clone() for t in vision.core.Store.traces(filter)]
+}
+
+test "a request is recorded with its spans, wide event, logs and queued message" {
+    provide {
+        Core, vision.queue.Events.Memory,
+        Users.Live, Users.Http.App, vision.http.Trace, http.Call.Loopback,
+    } {
+        let api = Users.Http.Client { base: "http://local" }
+        let created = api.create(CreateUser { name: "Ada", email: "ada@example.com" })?
+        assert created.name == "Ada"
+
+        let traces = all_traces()
+        assert traces.len() == 1
+        let t = traces[0].clone()
+        assert t.method == "POST" && t.path == "/users"
+        assert t.status_code == .Some(201)
+        assert t.spans.len() == 2
+        assert t.spans[0].name == "http.request" && t.spans[0].parent_id is .None
+        assert t.spans[1].name == "users.insert"
+        assert t.spans[1].parent_id == .Some(t.spans[0].id.clone())
+        assert t.logs.len() == 1 && t.logs[0].trace_id == .Some(t.id.clone())
+        assert std.json.encode(t.metadata).contains("\"userId\":\"u_1\"")
+        assert std.json.encode(t).contains("\"statusCode\":201")
+        assert vision.queue.Events.stats()[0].pending == 1
+        assert vision.core.Store.logs(vision.core.LogFilter { search: .Some("created") }).len() == 1
+    }
+}
+
+test "a trace continues the caller's traceparent" {
+    provide { Core, vision.queue.Events.Memory, Users.Live, Users.Http.App, vision.http.Trace } {
+        let parent = "traceparent: 00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01\r\n"
+        let _ = http.call(.Get, "/missing", parent)
+        let t = all_traces()[0].clone()
+        assert t.id == "0af7651916cd43dd8448eb211c80319c"
+        assert t.spans[0].parent_id == .Some("b7ad6b7169203331")
+        assert t.status_code == .Some(404)
+    }
+}
+
+test "a failed span is marked and its failure reaches the caller" {
+    provide { Core } {
+        vision.core.Current.begin("GET", "/x", "root", .None)
+        let result = try vision.core.span("db", { => std.num.parse_u64("nope") catch { _ => fail std.NotFound {} } })
+        assert result.is_err()
+        let t = vision.core.Current.finish(.Some(500)) ?? fail std.NotFound {}
+        assert t.error() == .Some("failed")
+        assert t.spans[1].end_time is .Some
+    }
+}
+
+test "the store filters traces and drops the oldest beyond its capacity" {
+    provide { vision.core.Settings.Of("svc", 3, 2), vision.core.Store.Memory } {
+        for i in 1..=5 {
+            let n: u64 = i
+            vision.core.Store.add_trace(vision.core.Trace {
+                id: "t$n", timestamp: n * 100, method: if n == 4 { "POST" } else { "GET" }, path: "/p/$n",
+                status_code: .Some(if n == 5 { 500 } else { 200 }), duration: .Some(n.to_f64()),
+            })
+            vision.core.Store.add_log(vision.core.LogEntry { id: "l$n", timestamp: n, level: "info", message: "m$n" })
+        }
+        assert ids_of(vision.core.TraceFilter {}) == ["t5", "t4", "t3"]
+        assert ids_of(vision.core.TraceFilter { limit: 1 }) == ["t5"]
+        assert ids_of(vision.core.TraceFilter { status: .Some(500) }) == ["t5"]
+        assert ids_of(vision.core.TraceFilter { method: .Some("POST") }) == ["t4"]
+        assert ids_of(vision.core.TraceFilter { path: .Some("/3") }) == ["t3"]
+        assert ids_of(vision.core.TraceFilter { trace_id: .Some("t4") }) == ["t4"]
+        assert ids_of(vision.core.TraceFilter { since: .Some(400), until: .Some(450) }) == ["t4"]
+        assert ids_of(vision.core.TraceFilter { min_duration: .Some(4.5) }) == ["t5"]
+        assert vision.core.Store.trace("t1") is .None
+        assert vision.core.Store.logs(vision.core.LogFilter {}).len() == 2
+        vision.core.Store.clear_traces()
+        assert vision.core.Store.trace("t5") is .None
+    }
+}
+
+test "OTLP export keeps parent links and posts queued traces on flush" {
+    let t = vision.core.Trace {
+        id: "nanoid-1", timestamp: 1000, method: "GET", path: "/a", status_code: .Some(200),
+        spans: [
+            vision.core.Span { id: "root", trace_id: "nanoid-1", name: "http.request", start_time: 1000, end_time: .Some(1010) },
+            vision.core.Span { id: "kid", trace_id: "nanoid-1", parent_id: .Some("root"), name: "db", start_time: 1002, end_time: .Some(1004) },
+        ],
+    }
+    let spans = vision.core.to_otlp_spans(t)
+    assert spans.len() == 2
+    assert spans[1].parent_span_id == .Some(spans[0].context.span.span_id)
+    assert spans[0].context.span.trace_id == spans[1].context.span.trace_id
+    assert spans[0].end_time_unix_nano == 1_010_000_000
+
+    provide { std.sys.Clock.Test, vision.core.Settings.Dev, http.Client.Stub(.empty()) } {
+        provide { vision.core.Exporter.Otlp("http://127.0.0.1:4318/v1/traces") } {
+            http.ClientStubCtrl.on_post("/v1/traces", 200, "")
+            vision.core.Exporter.export(t)
+            vision.core.Exporter.flush()
+            assert vision.core.Exporter.dropped() == 0
+        }
+        provide { vision.core.Exporter.Otlp("http://127.0.0.1:4318/elsewhere") } {
+            vision.core.Exporter.export(t)
+            vision.core.Exporter.flush()
+            assert vision.core.Exporter.dropped() == 1
+        }
+    }
+}
+
+test "work in a fork joins the trace it came from" {
+    provide { Core, std.tasks.PoolTasks } {
+        vision.core.Current.begin("GET", "/x", "root", .None)
+        let at = vision.core.here()
+        let _ = all {
+            vision.core.in_trace(at, { => vision.core.span("left", { => vision.core.log("info", "l") }) }),
+            vision.core.in_trace(at, { => vision.core.span("right", { => vision.core.log("info", "r") }) }),
+        }
+        vision.core.span("after", { => () })
+        let t = vision.core.Current.finish(.Some(200)) ?? fail std.NotFound {}
+        assert t.spans.len() == 4 && t.logs.len() == 2
+        for i in 1..4 { assert t.spans[i].parent_id == .Some(t.spans[0].id.clone()) && t.spans[i].end_time is .Some }
+        assert vision.core.here() is .None
+    }
+}
+
+test "exported spans keep fractions of a millisecond, numbers and a remote parent" {
+    let attributes = vision.core.with_member(.None, "http.status_code", std.json.Value.from_u64(201))
+    let t = vision.core.Trace {
+        id: "4bf92f3577b34da6a3ce929d0e0e4736", timestamp: 1, method: "GET", path: "/", spans: [vision.core.Span {
+            id: "00f067aa0ba902b7", trace_id: "", parent_id: .Some("b7ad6b7169203331"), name: "root", start_time: 1,
+            duration: .Some(0.25), attributes: .Some(move attributes),
+        }],
+    }
+    let span = vision.core.to_otlp_spans(t)[0].clone()
+    assert span.end_time_unix_nano - span.start_time_unix_nano == 250_000
+    assert span.kind == otel.SpanKind.Server && span.attributes == [otel.Attribute.int("http.status_code", 201)]
+}

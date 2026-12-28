@@ -1,6 +1,0 @@
-namespace vision.tests
-
-test "email validator rejects invalid addresses" {
-    let ok = try vision.http.email("email", "bad-email")
-    assert ok.is_err()
-}

@@ -1,0 +1,24 @@
+/// The same application as `app.main`, as it would be deployed: telemetry and events in a SQLite
+/// file, traces sent to an OTLP collector, and no `LocalCors`.
+namespace app.prod
+
+fn setting(name: str, fallback: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? fallback.clone() }
+
+pub fn main() fails {
+    std.sys.IoError, std.os.Errno, http.RouteConflict, vision.queue.InvalidCron, sql.Error,
+} {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let file = setting("DATABASE", "vision.db")
+        let collector = setting("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://127.0.0.1:4318/v1/traces")
+        // The client refuses plain http and private addresses unless told otherwise.
+        let client = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+        provide {
+            vision.Prod, vision.core.Feed.Console, vision.core.Settings.Of("example", 20_000, 100_000), sql.sqlite.Open(file, .{}),
+            vision.sqlite.Store, vision.sqlite.Events, http.Client.Reactor(client), vision.core.Exporter.Otlp(move collector),
+            app.Services, app.Shop.Http.App,
+            vision.http.ErrorHandler, vision.http.Trace,
+        } {
+            app.start()?
+        }
+    }
+}

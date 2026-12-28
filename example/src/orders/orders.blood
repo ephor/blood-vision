@@ -1,0 +1,20 @@
+/// What other services and HTTP callers may ask of orders.
+namespace app.orders
+
+@derive(std.Json, Eq, Show)
+pub struct CreateOrder { pub email: str, pub sku: str, pub quantity: u32 }
+
+@derive(std.Json, Eq, Show)
+pub struct Order { pub id: str, pub email: str, pub sku: str, pub quantity: u32, pub charge_id: str }
+
+/// The payload of `order.created` is an [[Order]].
+pub const CREATED: str = "order.created"
+
+@derive(http.Api)
+pub service Orders {
+    @http.post(path: "/orders", status: 201)
+    @http.body(input)
+    fn create(input: CreateOrder) -> Order fails {
+        vision.http.ValidationError, app.inventory.OutOfStock, app.payments.Declined, vision.queue.QueueError,
+    }
+}

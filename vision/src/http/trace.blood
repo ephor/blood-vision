@@ -1,0 +1,45 @@
+namespace vision.http
+
+const MAX_CAPTURED_BODY: u64 = 65_536
+
+/// Records every request as a trace. Provide it last so that it sees what the other layers answer.
+pub layer Trace: http.App needs {
+    http.App, vision.core.Settings, vision.core.Current, vision.core.Store, vision.core.Exporter, vision.core.Feed,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.method() is http.Method.Options { return http.App.handle(mut req) }
+        let path = std.text.from_utf8_slice(req.path()) ?? ""
+        let query = std.text.from_utf8_slice(req.query()) ?? ""
+        let method = http.method_name(req.method())
+        let header = req.header("traceparent") ?? ""
+        let parent = std.log.SpanContext.parse_traceparent(header)
+
+        vision.core.Current.begin(method, path, "http.request", parent)
+        vision.core.Current.set_attribute("http.method", text_value(method))
+        vision.core.Current.set_attribute("http.path", text_value(path))
+        if !query.is_empty() { vision.core.Current.set_attribute("http.query", text_value(query)) }
+        if req.route_pattern() is .Some(route) {
+            vision.core.Current.set_attribute("http.route", .Str { value: route.to_owned() })
+        }
+        let seen = vision.core.with_member(.None, "url", text_value(path))
+        if !req.body_bytes().is_empty() {
+            seen = vision.core.with_member(.Some(move seen), "body", body_value(req.body_bytes()))
+        }
+        vision.core.Current.annotate("request", seen)
+
+        let res = http.App.handle(mut req)
+        vision.core.Current.set_attribute("http.status_code", std.json.Value.from_u64(res.status.to_u64()))
+        if res.status >= 500 { vision.core.Current.set_attribute("error", .Bool { value: true }) }
+        if vision.core.Current.finish(.Some(res.status)) is .Some(done) { vision.core.record_trace(done) }
+        res
+    }
+}
+
+fn text_value(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+fn body_value(bytes: [u8]) -> std.json.Value {
+    if bytes.len() > MAX_CAPTURED_BODY { return text_value("<truncated>") }
+    std.json.Value.parse_bytes(bytes) ?? text_value(std.text.from_utf8_slice(bytes) ?? "<binary>")
+}

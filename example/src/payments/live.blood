@@ -1,0 +1,31 @@
+namespace app.payments
+
+const LIMIT_CENTS: u64 = 10_000
+
+/// Stands in for a payment provider; it declines anything above the limit.
+pub layer Payments.Live: Payments needs { vision.Telemetry, app.Ids } {
+    fn charge(email: str, cents: u64) -> Charge fails { Declined } {
+        vision.core.span("payments.charge", { =>
+            vision.core.log("info", "charging $cents cents to $email")
+            if cents > LIMIT_CENTS {
+                vision.core.log("error", "the provider declined $cents cents")
+                fail Declined { reason: "over the limit" }
+            }
+            let done = Charge { id: app.Ids.next("ch"), cents }
+            vision.core.add_context("payment", done)
+            vision.core.log("info", "charged as ${done.id}")
+            done
+        })?
+    }
+}
+
+/// Issues a receipt for every order.
+pub layer Receipts: vision.queue.EventHandler needs { vision.queue.EventHandler, vision.Telemetry } {
+    fn on_event(message: vision.queue.EventMessage) fails { vision.queue.JobError } {
+        if message.topic == app.orders.CREATED {
+            let order = message.decode<app.orders.Order>()?
+            vision.core.span("payments.receipt", { => vision.core.log("info", "receipt for ${order.charge_id}") })
+        }
+        vision.queue.EventHandler.on_event(message)?
+    }
+}

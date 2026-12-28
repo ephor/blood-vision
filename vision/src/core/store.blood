@@ -1,0 +1,107 @@
+namespace vision.core
+
+/// Every set field must match; `path` matches as a substring and times are epoch milliseconds.
+@derive(Show)
+pub struct TraceFilter {
+    pub method: Option<str> = .None,
+    pub path: Option<str> = .None,
+    pub trace_id: Option<str> = .None,
+    pub status: Option<u16> = .None,
+    pub since: Option<u64> = .None,
+    pub until: Option<u64> = .None,
+    pub min_duration: Option<f64> = .None,
+    pub limit: u64 = 100,
+}
+
+@derive(Show)
+pub struct LogFilter {
+    pub level: Option<str> = .None,
+    pub search: Option<str> = .None,
+    pub trace_id: Option<str> = .None,
+    pub limit: u64 = 100,
+}
+
+/// Where telemetry is kept. A SQL-backed layer implements the same operations.
+pub service Store {
+    fn add_trace(trace: Trace)
+    fn add_log(entry: LogEntry)
+    /// Newest first.
+    fn traces(filter: TraceFilter) -> Vec<Trace>
+    fn trace(id: str) -> Option<Trace>
+    /// Newest first.
+    fn logs(filter: LogFilter) -> Vec<LogEntry>
+    fn clear_traces()
+    fn clear_logs()
+}
+
+pub fn TraceFilter.matches(f: TraceFilter, t: Trace) -> bool {
+    if f.method is .Some(m) { if t.method != m { return false } }
+    if f.path is .Some(p) { if !t.path.contains(p) { return false } }
+    if f.trace_id is .Some(id) { if t.id != id { return false } }
+    if f.status is .Some(s) { if (t.status_code ?? 0) != s { return false } }
+    if f.since is .Some(at) { if t.timestamp < at { return false } }
+    if f.until is .Some(at) { if t.timestamp > at { return false } }
+    if f.min_duration is .Some(ms) { if (t.duration ?? 0.0) < ms { return false } }
+    true
+}
+
+pub fn LogFilter.matches(f: LogFilter, e: LogEntry) -> bool {
+    if f.level is .Some(l) { if e.level != l { return false } }
+    if f.search is .Some(s) { if !e.message.contains(s) { return false } }
+    if f.trace_id is .Some(id) { if (e.trace_id ?? "") != id { return false } }
+    true
+}
+
+pub layer Store.Memory: Store needs { Settings } {
+    let kept_traces: std.sync.Shared<std.sync.Mutex<Vec<Trace>>> = std.sync.Shared.new_mutex<Vec<Trace>>([])
+    let kept_logs: std.sync.Shared<std.sync.Mutex<Vec<LogEntry>>> = std.sync.Shared.new_mutex<Vec<LogEntry>>([])
+
+    fn add_trace(trace: Trace) {
+        let cap = Settings.max_traces()
+        if cap == 0 { return }
+        std.sync.Shared.with_mutex(kept_traces, { mut list =>
+            if list.len() >= cap { list.drop_front(1) }
+            list.push(trace.clone())
+        })
+    }
+
+    fn add_log(entry: LogEntry) {
+        let cap = Settings.max_logs()
+        if cap == 0 { return }
+        std.sync.Shared.with_mutex(kept_logs, { mut list =>
+            if list.len() >= cap { list.drop_front(1) }
+            list.push(entry.clone())
+        })
+    }
+
+    fn traces(filter: TraceFilter) -> Vec<Trace> {
+        std.sync.Shared.with_mutex(kept_traces, { list =>
+            let out: Vec<Trace> = []
+            let i = list.len()
+            while i > 0 && out.len() < filter.limit {
+                i -= 1
+                if filter.matches(list[i]) { out.push(list[i].clone()) }
+            }
+            out
+        })
+    }
+
+    fn trace(id: str) -> Option<Trace> {
+        std.sync.Shared.with_mutex(kept_traces, { list => list.find({ t => t.id == id }) })
+    }
+
+    fn logs(filter: LogFilter) -> Vec<LogEntry> {
+        std.sync.Shared.with_mutex(kept_logs, { list =>
+            let out: Vec<LogEntry> = []
+            let i = list.len()
+            while i > 0 && out.len() < filter.limit {
+                i -= 1
+                if filter.matches(list[i]) { out.push(list[i].clone()) }
+            }
+            out
+        })
+    }
+
+    fn clear_traces() { std.sync.Shared.with_mutex(kept_traces, { mut list => list.clear() }) }
+    fn clear_logs() { std.sync.Shared.with_mutex(kept_logs, { mut list => list.clear() }) }
+}

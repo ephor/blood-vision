@@ -1,0 +1,260 @@
+namespace panel
+
+@derive(Copy, Eq)
+pub enum Tone { Neutral, Info, Ok, Warn, Danger }
+
+fn pt(n: f32) -> ui.Sizing { ui.Sizing.Fixed { pt: n } }
+
+fn tone_ink(p: Look, tone: Tone) -> ui.Color {
+    match tone {
+        Tone.Neutral => p.dim
+        Tone.Info => p.blue
+        Tone.Ok => p.green
+        Tone.Warn => p.amber
+        Tone.Danger => p.red
+    }
+}
+
+fn method_ink(p: Look, method: str) -> ui.Color {
+    if method == "GET" { return p.blue }
+    if method == "POST" { return p.green }
+    if method == "PUT" || method == "PATCH" { return p.amber }
+    if method == "DELETE" { return p.red }
+    p.violet
+}
+
+/// An upper estimate, in em, of the width of `c` in a semibold system font.
+fn glyph_em(c: u8) -> f32 {
+    if c == 'M' || c == 'W' || c == 'm' || c == 'w' || c == '@' || c == '%' { return 1.0 }
+    if c == 'i' || c == 'j' || c == 'l' || c == 'I' || c == ' ' || c == '.' || c == ',' || c == ':' { return 0.33 }
+    if c == 'f' || c == 'r' || c == 't' || c == '/' || c == '-' { return 0.44 }
+    if c >= 'a' && c <= 'z' { return 0.62 }
+    if c >= '0' && c <= '9' { return 0.68 }
+    0.78
+}
+
+/// The web surface measures every glyph as 7/13 em and clips text to that width. The spacing
+/// widens the estimate to fit `text`; the browser renderer does not draw it.
+fn font(text: str, size: f32, face: u8) -> ui.Font {
+    let extra: f32 = 0.09
+    if face != ui.FACE_MONO && face != ui.FACE_TABULAR_MONO {
+        let total: f32 = 0.0
+        let count: f32 = 0.0
+        for i in 0..text.len() {
+            if ui.utf8_is_lead(text.byte(i)) {
+                total += glyph_em(text.byte(i))
+                count += 1.0
+            }
+        }
+        extra = if count > 0.0 { total / count - 7.0 / 13.0 } else { 0.0 }
+    }
+    ui.Font { size_pt: size, face, explicit_face: true, letter_spacing: size * extra }
+}
+
+fn words(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color) {
+    let st = v.style(ui.Style { font: font(text, size, face), color: .Some(color) })
+    v.text(key, text, st)
+}
+
+fn cell(mut v: ui.View<Msg>, key: str, text: str, w: ui.Sizing, face: u8, color: ui.Color) {
+    let st = v.style(ui.Style { font: font(text, 12.5, face), color: .Some(color) })
+    v.text_box(key, text, w, pt(18.0), st)
+}
+
+fn status_tone(code: u64) -> Tone {
+    if code >= 500 { return .Danger }
+    if code >= 400 { return .Warn }
+    if code == 0 { return .Neutral }
+    .Ok
+}
+
+fn level_tone(level: str) -> Tone {
+    if level == "error" || level == "fatal" { return .Danger }
+    if level == "warn" { return .Warn }
+    if level == "info" { return .Info }
+    .Neutral
+}
+
+fn chip(mut v: ui.View<Msg>, key: str, label: str, color: ui.Color, fill: ui.Color, w: ui.Sizing) {
+    let st = v.style(ui.Style { bg: .Some(fill), radius: 5.0, pad: ui.Insets.xy(7.0, 3.0) })
+    let face = font(label, 11.0, ui.FACE_SEMIBOLD)
+    face.align = .Center
+    let label_st = v.style(ui.Style { font: face, color: .Some(color) })
+    v.row(key, ui.Box { style: st, w, align: .Center }) { mut v => v.text_box("label", label, w_inside(w), pt(15.0), label_st) }
+}
+
+fn w_inside(w: ui.Sizing) -> ui.Sizing { if w is .Hug { .Hug } else { .Fill } }
+
+fn badge(p: Look, mut v: ui.View<Msg>, key: str, label: str, tone: Tone) {
+    chip(mut v, key, label, tone_ink(p, tone), tone_ink(p, tone).with_alpha(0.13), .Hug)
+}
+
+/// A status code: quiet when all is well, coloured when it is not.
+fn code_chip(p: Look, mut v: ui.View<Msg>, code: u64) {
+    let tone = status_tone(code)
+    let label = if code == 0 { "-" } else { "$code" }
+    if tone == Tone.Ok || tone == Tone.Neutral { chip(mut v, "status", label, p.dim, p.ink.with_alpha(0.07), pt(44.0)) }
+    else { chip(mut v, "status", label, tone_ink(p, tone), tone_ink(p, tone).with_alpha(0.13), pt(44.0)) }
+}
+
+/// `method` in a column that fits words of `chars` letters.
+fn method_word(p: Look, mut v: ui.View<Msg>, method: str, chars: u64) {
+    cell(mut v, "method", method, pt(chars.to_f32() * MONO_W), ui.FACE_MONO, method_ink(p, method))
+}
+
+fn action(p: Look, mut v: ui.View<Msg>, key: str, label: str, primary: bool, move msg: Msg) {
+    let face = font(label, 12.5, ui.FACE_SEMIBOLD)
+    face.align = .Center
+    let st = if primary {
+        v.style(ui.Style {
+            font: face, bg: .Some(p.accent), hover_bg: .Some(p.accent.with_alpha(0.85)), color: .Some(rgb(0xffffff)),
+            radius: 8.0, pad: ui.Insets.xy(18.0, 6.0),
+        })
+    } else {
+        v.style(ui.Style {
+            font: face, bg: .Some(p.card), hover_bg: .Some(p.band), color: .Some(p.ink),
+            radius: 8.0, border_w: 1.0, border: .Some(p.line), pad: ui.Insets.xy(12.0, 6.0),
+        })
+    }
+    v.button_box(key, label, .Hug, pt(34.0), st, move msg)
+}
+
+fn tabs(p: Look, mut v: ui.View<Msg>, key: str, names: [str], active: u64, pick: |u64| -> Msg) {
+    let rail = v.style(ui.Style { bg: .Some(p.band), radius: 8.0, border_w: 1.0, border: .Some(p.line), pad: ui.Insets.all(3.0) })
+    v.row(key, ui.Box { w: .Hug, gap: 2.0, align: .Center, style: rail }) { mut v =>
+        for i in 0..names.len() {
+            let chosen = i == active
+            let face = font(names[i], 12.0, ui.FACE_SEMIBOLD)
+            face.align = .Center
+            let st = v.style(ui.Style {
+                font: face, radius: 6.0, pad: ui.Insets.xy(10.0, 4.0),
+                bg: .Some(if chosen { p.ink.with_alpha(0.1) } else { ui.Color.clear() }),
+                hover_bg: .Some(p.ink.with_alpha(0.06)), color: .Some(if chosen { p.ink } else { p.dim }),
+            })
+            v.button_box(names[i], names[i], .Hug, pt(26.0), st, pick(i))
+            v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        }
+    }
+}
+
+fn panel(p: Look, mut v: ui.View<Msg>, key: str, pad: f32, gap: f32, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { bg: .Some(p.card), radius: 10.0, border_w: 1.0, border: .Some(p.line), clip_children: true })
+    v.col(key, ui.Box { gap, pad: ui.Insets.all(pad), style: st }) { mut v => body(mut v) }
+}
+
+fn card(p: Look, mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) { panel(p, mut v, key, 16.0, 12.0, body) }
+
+/// A clickable row with a filled background while it is chosen.
+fn list_row(p: Look, mut v: ui.View<Msg>, ix: u64, chosen: bool, h: f32, move msg: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style {
+        radius: 7.0, clip_children: true,
+        bg: .Some(if chosen { p.ink.with_alpha(0.09) } else { ui.Color.clear() }), hover_bg: .Some(p.ink.with_alpha(if chosen { 0.09 } else { 0.045 })),
+    })
+    v.row_ix(ix, ui.Box { h: pt(h), align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
+        v.on_click(move msg)
+        if chosen { v.describe(ui.SELECTABLE | ui.SELECTED, "") }
+        body(mut v)
+    }
+}
+
+fn rule(p: Look, mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(p.line) })
+    v.rect(key, ui.Box { h: pt(1.0), style: st })
+}
+
+fn wall(p: Look, mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(p.line) })
+    v.rect(key, ui.Box { w: pt(1.0), h: .Fill, style: st })
+}
+
+/// A bordered table: `heads`, then rows drawn with `table_row`. A width of 0 fills.
+fn table(p: Look, mut v: ui.View<Msg>, key: str, names: [str], widths: [f32], rows: |mut ui.View<Msg>| -> ()) {
+    panel(p, mut v, key, 0.0, 0.0) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(p.band) })
+        v.row("heads", ui.Box { h: pt(38.0), gap: 14.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0), style: st }) { mut v =>
+            for i in 0..names.len() {
+                let w: ui.Sizing = if widths[i] > 0.0 { pt(widths[i]) } else { .Fill }
+                cell(mut v, names[i], names[i], w, ui.FACE_MEDIUM, p.dim)
+            }
+        }
+        rows(mut v)
+    }
+}
+
+fn table_row(p: Look, mut v: ui.View<Msg>, ix: u64, link: Option<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    let hover: Option<ui.Color> = if link is .Some { .Some(p.ink.with_alpha(0.04)) } else { .None }
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: hover })
+    v.row_at("line", ix, ui.Box { h: pt(1.0) }) { mut v => rule(p, mut v, "rule") }
+    v.row_ix(ix, ui.Box { h: pt(38.0), gap: 14.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0), style: st }) { mut v =>
+        if link is .Some(msg) { v.on_click(msg.clone()) }
+        body(mut v)
+    }
+}
+
+fn empty(p: Look, mut v: ui.View<Msg>, text: str) {
+    v.row("empty", ui.Box { pad: ui.Insets.xy(14.0, 18.0) }) { mut v => words(mut v, "t", text, 13.0, 0, p.dim) }
+}
+
+fn heading(p: Look, mut v: ui.View<Msg>, key: str, text: str) { words(mut v, key, text, 14.0, ui.FACE_SEMIBOLD, p.ink) }
+
+fn caption(p: Look, mut v: ui.View<Msg>, key: str, text: str) { words(mut v, key, text, 12.0, ui.FACE_MEDIUM, p.dim) }
+
+/// A section title with a link on the right.
+fn section(p: Look, mut v: ui.View<Msg>, key: str, title: str, link: str, page: Page) {
+    v.row(key, ui.Box { h: pt(24.0), align: .Center }) { mut v =>
+        heading(p, mut v, "h", title)
+        v.spacer("push", .Fill, .Fill)
+        v.row("link", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            v.on_click(Msg.Goto { page: page_index(page) })
+            words(mut v, "t", link, 12.5, ui.FACE_MEDIUM, p.dim)
+            icon(mut v, "i", Icon.Arrow, p.dim)
+        }
+    }
+}
+
+fn value_ink(p: Look, text: str) -> ui.Color {
+    if text.starts_with("\"") { return p.green }
+    if text.starts_with("true") || text.starts_with("false") || text.starts_with("null") { return p.violet }
+    if text.starts_with("{") || text.starts_with("}") || text.starts_with("[") || text.starts_with("]") { return p.dim }
+    p.amber
+}
+
+/// Where the value starts in a line of `pretty`, 0 when the line has no key.
+fn value_at(text: str) -> u64 {
+    if !text.starts_with("\"") { return 0 }
+    let at = std.text.find(text, "\": ") catch { _ => return 0 }
+    at + 3
+}
+
+const MONO_EM: f32 = 0.6
+
+fn json_line(p: Look, mut v: ui.View<Msg>, ix: u64, text: str) {
+    let n = text.len()
+    let lead: u64 = 0
+    while lead < n && text.byte(lead) == ' ' { lead += 1 }
+    let rest = text[lead..n].clone()
+    let at = value_at(rest)
+    v.row_ix(ix, ui.Box { h: pt(18.0), align: .Center }) { mut v =>
+        v.spacer("lead", pt(lead.to_f32() * 12.0 * MONO_EM), .Fill)
+        if at > 0 { words(mut v, "k", rest[0..at], 12.0, ui.FACE_MONO, p.blue) }
+        let value = rest[at..rest.len()]
+        words(mut v, "v", value, 12.0, ui.FACE_MONO, value_ink(p, value))
+    }
+}
+
+fn code_block(p: Look, mut v: ui.View<Msg>, key: str, lines: Vec<str>) {
+    let st = v.style(ui.Style { bg: .Some(p.well), radius: 8.0, border_w: 1.0, border: .Some(p.line), clip_children: true })
+    v.col(key, ui.Box { style: st, pad: ui.Insets.all(12.0) }) { mut v =>
+        for i in 0..lines.len() { json_line(p, mut v, i, lines[i]) }
+    }
+}
+
+fn input(p: Look, mut v: ui.View<Msg>, key: str, label: str, value: str, w: ui.Sizing, send: |move str| -> Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(p.well), color: .Some(p.ink), radius: 8.0, border_w: 1.0, border: .Some(p.line), pad: ui.Insets.xy(10.0, 6.0),
+    })
+    v.col(key, ui.Box { w, gap: 6.0 }) { mut v =>
+        caption(p, mut v, "label", label)
+        v.field("value", label, value, ui.FieldSpec { h: pt(34.0), style: st }, send)
+    }
+}

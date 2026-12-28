@@ -1,0 +1,85 @@
+namespace vision.queue
+
+pub const MAX_ATTEMPTS: u32 = 3
+const RETRY_BASE_MS: u64 = 1000
+
+fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.num.max<i64>(std.time.wall_ns() / 1_000_000, 0).to_u64()
+}
+
+/// Closes the current job trace as `200` or `500` and records it.
+fn end_job(error: Option<str>) needs {
+    vision.core.Settings, vision.core.Current, vision.core.Store, vision.core.Exporter, vision.core.Feed,
+} {
+    if error is .Some(text) {
+        vision.core.Current.set_attribute("error", .Bool { value: true })
+        vision.core.Current.set_attribute("error.message", .Str { value: text.clone() })
+    }
+    let status: u16 = if error is .None { 200 } else { 500 }
+    if vision.core.Current.finish(.Some(status)) is .Some(done) { vision.core.record_trace(done) }
+}
+
+/// Delivers every message that is due and returns how many ran. A failed one comes back after
+/// one second, then two, and is dropped after [[MAX_ATTEMPTS]].
+pub fn work_events() -> u64 needs {
+    Events, EventHandler, std.sys.Clock,
+    vision.core.Settings, vision.core.Current, vision.core.Store, vision.core.Exporter, vision.core.Feed,
+} {
+    let ran: u64 = 0
+    while Events.take(now_ms()) is .Some(message) {
+        ran += 1
+        vision.core.Current.begin("JOB", "event/${message.topic}", "event.${message.topic}", .None)
+        vision.core.Current.set_attribute("event.attempt", std.json.Value.from_u64(message.attempt.to_u64() + 1))
+        if !message.trace_id.is_empty() { vision.core.add_context("causedBy", message.trace_id) }
+        let outcome = try EventHandler.on_event(message)
+        match outcome {
+            .Ok(_) => {
+                Events.complete(message)
+                end_job(.None)
+            },
+            .Err(e) => {
+                let is_last = message.attempt + 1 >= MAX_ATTEMPTS
+                let delay = RETRY_BASE_MS << message.attempt.to_u64()
+                let retry_at: Option<u64> = if is_last { .None } else { .Some(now_ms() + delay) }
+                Events.reject(message, e.message, retry_at)
+                end_job(.Some(e.message.clone()))
+            },
+        }
+    }
+    ran
+}
+
+/// Runs every cron job that is due and returns how many ran. Failed runs are retried at once.
+pub fn work_cron() -> u64 needs {
+    Cron, CronHandler, std.sys.Clock,
+    vision.core.Settings, vision.core.Current, vision.core.Store, vision.core.Exporter, vision.core.Feed,
+} {
+    let due = Cron.take_due(now_ms())
+    for job in due {
+        vision.core.Current.begin("JOB", "cron/${job.name}", "cron.${job.name}", .None)
+        let error: Option<str> = .None
+        for attempt in 1..=job.attempts {
+            vision.core.Current.set_attribute("cron.attempt", std.json.Value.from_u64(attempt.to_u64()))
+            let outcome = try CronHandler.on_cron(job.name)
+            if outcome is .Err(e) { error = .Some(e.message.clone()) } else {
+                error = .None
+                break
+            }
+        }
+        Cron.finished(job.name, now_ms(), error is .None)
+        end_job(error)
+    }
+    due.len()
+}
+
+/// Works events and cron every `poll_ms` until the task scope around it is cancelled.
+pub fn run(poll_ms: u64) needs {
+    Events, EventHandler, Cron, CronHandler, std.sys.Clock, std.tasks.Tasks,
+    vision.core.Settings, vision.core.Current, vision.core.Store, vision.core.Exporter, vision.core.Feed,
+} {
+    loop {
+        let _ = work_events()
+        let _ = work_cron()
+        if (try std.tasks.sleep(std.time.millis(poll_ms.to_i64()))).is_err() { return }
+    }
+}

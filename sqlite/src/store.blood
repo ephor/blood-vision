@@ -1,0 +1,101 @@
+namespace vision.sqlite
+
+@derive(sql.Row)
+struct Body { body: str }
+
+/// Traces and logs in the provided `sql.Db`, cut to the limits in `vision.core.Settings`.
+/// A write that fails is reported on standard error: telemetry must not fail a request.
+pub layer Store: vision.core.Store needs { vision.core.Settings, sql.Db, std.sys.Stdio } fails { sql.Error } {
+    let _ready: () = create_tables()?
+
+    fn add_trace(trace: vision.core.Trace) { report(try save_trace(trace)) }
+    fn add_log(entry: vision.core.LogEntry) { report(try save_log(entry)) }
+
+    fn traces(filter: vision.core.TraceFilter) -> Vec<vision.core.Trace> {
+        let found = try find_traces(filter)
+        match found {
+            .Ok { value } => [t.clone() for t in value]
+            .Err { error } => { complain(error); [] }
+        }
+    }
+
+    fn trace(id: str) -> Option<vision.core.Trace> {
+        let found = traces_of(vision.core.TraceFilter { trace_id: .Some(id.clone()), limit: 1 })
+        if found.is_empty() { .None } else { .Some(found[0].clone()) }
+    }
+
+    fn logs(filter: vision.core.LogFilter) -> Vec<vision.core.LogEntry> {
+        let found = try find_logs(filter)
+        match found {
+            .Ok { value } => [e.clone() for e in value]
+            .Err { error } => { complain(error); [] }
+        }
+    }
+
+    fn clear_traces() { report(try sql"DELETE FROM vision_traces".exec()) }
+    fn clear_logs() { report(try sql"DELETE FROM vision_logs".exec()) }
+}
+
+fn complain(error: sql.Error) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("vision.sqlite: $error") }
+
+fn report<T>(done: Result<T, sql.Error>) needs { std.sys.Stdio } {
+    if done is .Err { error } { complain(error) }
+}
+
+fn traces_of(filter: vision.core.TraceFilter) -> Vec<vision.core.Trace> needs { sql.Db, std.sys.Stdio } {
+    let found = try find_traces(filter)
+    match found {
+        .Ok { value } => [t.clone() for t in value]
+        .Err { error } => { complain(error); [] }
+    }
+}
+
+fn save_trace(t: vision.core.Trace) -> i64 needs { vision.core.Settings, sql.Db } fails { sql.Error } {
+    let cap = whole(vision.core.Settings.max_traces())
+    if cap == 0 { return 0 }
+    let status: Option<i64> = if t.status_code is .Some(code) { .Some(code.to_i64()) } else { .None }
+    let _ = sql"INSERT INTO vision_traces(id, at, method, path, status, duration, body) VALUES(${t.id}, ${whole(t.timestamp)}, ${t.method}, ${t.path}, $status, ${t.duration}, ${std.json.encode(t)})".exec()?
+    sql"DELETE FROM vision_traces WHERE seq <= (SELECT max(seq) FROM vision_traces) - $cap".exec()?
+}
+
+fn save_log(e: vision.core.LogEntry) -> i64 needs { vision.core.Settings, sql.Db } fails { sql.Error } {
+    let cap = whole(vision.core.Settings.max_logs())
+    if cap == 0 { return 0 }
+    let _ = sql"INSERT INTO vision_logs(level, message, trace_id, body) VALUES(${e.level}, ${e.message}, ${e.trace_id}, ${std.json.encode(e)})".exec()?
+    sql"DELETE FROM vision_logs WHERE seq <= (SELECT max(seq) FROM vision_logs) - $cap".exec()?
+}
+
+/// `instr` rather than `LIKE`: it is case sensitive and has no wildcards, like the memory store.
+fn find_traces(f: vision.core.TraceFilter) -> Vec<vision.core.Trace> needs { sql.Db } fails { sql.Error } {
+    let status: Option<i64> = if f.status is .Some(code) { .Some(code.to_i64()) } else { .None }
+    let since: Option<i64> = if f.since is .Some(at) { .Some(whole(at)) } else { .None }
+    let until: Option<i64> = if f.until is .Some(at) { .Some(whole(at)) } else { .None }
+    let filter = sql.where_all([
+        sql.opt(f.method, |x| sql"method = $x"),
+        sql.opt(f.path, |x| sql"instr(path, $x) > 0"),
+        sql.opt(f.trace_id, |x| sql"id = $x"),
+        sql.opt(status, |x| sql"coalesce(status, 0) = $x"),
+        sql.opt(since, |x| sql"at >= $x"),
+        sql.opt(until, |x| sql"at <= $x"),
+        sql.opt(f.min_duration, |x| sql"coalesce(duration, 0) >= $x"),
+    ])
+    let rows = sql"SELECT body FROM vision_traces $filter ORDER BY seq DESC LIMIT ${whole(f.limit)}".query_as<Body>()?
+    decoded<vision.core.Trace>(rows)
+}
+
+fn find_logs(f: vision.core.LogFilter) -> Vec<vision.core.LogEntry> needs { sql.Db } fails { sql.Error } {
+    let filter = sql.where_all([
+        sql.opt(f.level, |x| sql"level = $x"),
+        sql.opt(f.search, |x| sql"instr(message, $x) > 0"),
+        sql.opt(f.trace_id, |x| sql"trace_id = $x"),
+    ])
+    let rows = sql"SELECT body FROM vision_logs $filter ORDER BY seq DESC LIMIT ${whole(f.limit)}".query_as<Body>()?
+    decoded<vision.core.LogEntry>(rows)
+}
+
+/// Rows an older version wrote in a shape that no longer fits are left out.
+fn decoded<T: std.Json + std.Clone>(rows: Vec<Body>) -> Vec<T> {
+    let out: Vec<T> = []
+    for r in rows { if (try std.json.decode<T>(r.body)) is .Ok { value } { out.push(value.clone()) } }
+    out
+}

@@ -1,0 +1,44 @@
+namespace vision.http
+
+const MAX_TRACKED_CLIENTS: u64 = 10_000
+
+pub struct RateLimitConfig {
+    /// Requests a client may make in a burst; they are earned back evenly over `window_ms`.
+    pub requests: u64,
+    pub window_ms: u64,
+}
+
+fn new_limiter(cfg: RateLimitConfig) -> std.sync.Shared<std.sync.Mutex<ratelimit.KeyedLimiter<str>>> fails { ratelimit.Error } {
+    let rate = ratelimit.Rate.per_period(cfg.requests, std.u64.saturating_mul(cfg.window_ms, 1_000_000))?
+    let limits = ratelimit.KeyedConfig { rate, burst: cfg.requests, max_keys: MAX_TRACKED_CLIENTS }
+    std.sync.Shared.new_mutex(ratelimit.KeyedLimiter.new<str>(limits)?)
+}
+
+/// Limits each client per method and path. Clients are told apart by `x-forwarded-for` or
+/// `x-real-ip`, which only a trusted proxy can set; without one, all share a single limit.
+pub layer RateLimit(cfg: RateLimitConfig): http.App needs { http.App, std.sys.Clock } fails { ratelimit.Error } {
+    let limiter: std.sync.Shared<std.sync.Mutex<ratelimit.KeyedLimiter<str>>> = new_limiter(cfg)?
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let client = req.header("x-forwarded-for") ?? req.header("x-real-ip") ?? "local"
+        let path = std.text.from_utf8_slice(req.path()) ?? ""
+        let key = "$client ${http.method_name(req.method())} $path"
+        let now = std.sys.Clock.now()
+        let wait_ns = std.sync.Shared.with_mutex(limiter, { mut l => wait_for(mut l, key, now) })
+        if wait_ns == 0 { return http.App.handle(mut req) }
+        let seconds = (wait_ns - 1) / 1_000_000_000 + 1
+        http.Response.error_json(429, "rate_limited", "too many requests").with_header("Retry-After", "$seconds")
+    }
+}
+
+/// Nanoseconds until the request may be retried, `0` when it is admitted.
+fn wait_for(mut limiter: ratelimit.KeyedLimiter<str>, key: str, now: u64) -> u64 {
+    let decision = limiter.check(key, now) ?? ratelimit.Decision.ExceedsBurst
+    match decision {
+        .Allowed => 0,
+        .Denied { retry_after_ns } => std.num.max<u64>(retry_after_ns, 1),
+        .ExceedsBurst => 1_000_000_000,
+    }
+}

@@ -1,0 +1,40 @@
+namespace vision.core
+
+pub shareable service Settings {
+    fn service_name() -> str
+    fn max_traces() -> u64
+    fn max_logs() -> u64
+    /// Key names whose values never reach the store, the exporter or the dashboard.
+    fn secrets() -> Vec<str> { default_secrets() }
+}
+
+pub layer Settings.Dev: Settings {
+    fn service_name() -> str { "blood-vision" }
+    fn max_traces() -> u64 { 1000 }
+    fn max_logs() -> u64 { 10_000 }
+}
+
+/// The development limits under the application's own name.
+pub layer Settings.Named(move name: str): Settings {
+    fn service_name() -> str { name.clone() }
+    fn max_traces() -> u64 { 1000 }
+    fn max_logs() -> u64 { 10_000 }
+}
+
+pub layer Settings.Of(move name: str, move traces: u64, move logs: u64): Settings {
+    fn service_name() -> str { name.clone() }
+    fn max_traces() -> u64 { traces }
+    fn max_logs() -> u64 { logs }
+}
+
+/// Masks `names` too. Provide it after the `Settings` layer it extends.
+pub layer Settings.WithSecrets(move names: Vec<str>): Settings needs { Settings } {
+    fn service_name() -> str { Settings.service_name() }
+    fn max_traces() -> u64 { Settings.max_traces() }
+    fn max_logs() -> u64 { Settings.max_logs() }
+    fn secrets() -> Vec<str> {
+        let all = Settings.secrets()
+        for name in names { all.push(name.clone()) }
+        all
+    }
+}

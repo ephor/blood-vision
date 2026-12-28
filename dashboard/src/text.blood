@@ -1,0 +1,66 @@
+namespace panel
+
+const MAX_LINES: u64 = 400
+
+fn put(mut out: Vec<str>, line: str) { if out.len() < MAX_LINES { out.push(line.clone()) } }
+
+fn pretty_into(mut out: Vec<str>, v: std.json.Value, indent: str, lead: str, tail: str) {
+    match v {
+        .Object { keys, values } if keys.len() > 0 => {
+            put(mut out, "$indent$lead{")
+            for i in 0..keys.len() {
+                let comma = if i + 1 < keys.len() { "," } else { "" }
+                pretty_into(mut out, values.get(i), "$indent  ", "\"${keys.get(i)}\": ", comma)
+            }
+            put(mut out, "$indent}$tail")
+        }
+        .List { items } if items.len() > 0 => {
+            put(mut out, "$indent$lead[")
+            for i in 0..items.len() {
+                let comma = if i + 1 < items.len() { "," } else { "" }
+                pretty_into(mut out, items.get(i), "$indent  ", "", comma)
+            }
+            put(mut out, "$indent]$tail")
+        }
+        _ => put(mut out, "$indent$lead${v.encode()}$tail")
+    }
+}
+
+/// The lines of `v` indented by two spaces, cut after `MAX_LINES`.
+pub fn pretty(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    pretty_into(mut out, v, "", "", "")
+    out
+}
+
+/// Like `pretty` for JSON text; anything else is split into its own lines.
+pub fn pretty_text(body: str) -> Vec<str> {
+    let parsed = try std.json.Value.parse(body)
+    match parsed {
+        .Ok { value } => pretty(value)
+        .Err { .. } => {
+            let out: Vec<str> = []
+            for line in body.split("\n") { put(mut out, line) }
+            out
+        }
+    }
+}
+
+fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Epoch milliseconds as a local `HH:MM:SS`.
+pub fn clock(ms: u64, tz_minutes: i32) -> str {
+    if ms == 0 { return "-" }
+    let secs = (ms / 1000).to_i64() + tz_minutes.to_i64() * 60
+    let day = (secs % 86_400).to_u64()
+    "${two(day / 3600)}:${two(day / 60 % 60)}:${two(day % 60)}"
+}
+
+/// Milliseconds with two decimals below 10 and none above.
+pub fn millis(ms: f64) -> str {
+    if ms >= 10.0 { return "${(ms + 0.5).to_u64()} ms" }
+    let hundredths = (ms * 100.0 + 0.5).to_u64()
+    "${hundredths / 100}.${two(hundredths % 100)} ms"
+}
+
+fn joined(parts: Vec<str>) -> str { std.text.join(parts, ", ") }

@@ -1,0 +1,130 @@
+namespace vision.core
+
+/// Sends finished traces elsewhere. `export` only queues; `flush` does the network work.
+pub shareable service Exporter {
+    fn export(trace: Trace)
+    fn flush()
+    /// Traces lost to a full queue or a failed upload.
+    fn dropped() -> u64
+}
+
+pub layer Exporter.Noop: Exporter {
+    fn export(_trace: Trace) {}
+    fn flush() {}
+    fn dropped() -> u64 { 0 }
+}
+
+/// Sends queued traces every `poll_ms` until the task scope around it is cancelled. Run it beside
+/// `vision.queue.run`, so that a slow collector does not hold up events.
+pub fn export_traces(poll_ms: u64) needs { Exporter, std.tasks.Tasks } {
+    loop {
+        Exporter.flush()
+        if (try std.tasks.sleep(std.time.millis(poll_ms.to_i64()))).is_err() { return }
+    }
+}
+
+const MAX_QUEUED_TRACES: u64 = 2048
+
+struct OtlpQueue {
+    pending: Vec<Trace>,
+    dropped: u64,
+}
+
+/// OTLP/HTTP export. `endpoint` is the full traces URL, such as `http://127.0.0.1:4318/v1/traces`.
+pub layer Exporter.Otlp(move endpoint: str): Exporter needs { Settings, http.Client, std.sys.Clock } {
+    let queue: std.sync.Shared<std.sync.Mutex<OtlpQueue>> =
+        std.sync.Shared.new_mutex(OtlpQueue { pending: [], dropped: 0 })
+
+    fn export(trace: Trace) {
+        std.sync.Shared.with_mutex(queue, { mut q =>
+            if q.pending.len() >= MAX_QUEUED_TRACES {
+                q.pending.drop_front(1)
+                q.dropped += 1
+            }
+            q.pending.push(trace.clone())
+        })
+    }
+
+    fn flush() {
+        let batch = std.sync.Shared.with_mutex(queue, { mut q => std.mem.take(mut q.pending) })
+        if batch.is_empty() { return }
+        let spans: Vec<otel.SpanData> = []
+        for t in batch { spans.append_cloned(to_otlp_spans(t)) }
+        let sender = otel.OtlpHttpExporter.new(otel.OtlpHttpConfig { endpoint: endpoint.clone() })
+        let resource = otel.Resource.with_service_name(Settings.service_name())
+        let sent = try sender.export_spans(resource, spans)
+        if sent.is_err() {
+            std.sync.Shared.with_mutex(queue, { mut q => q.dropped += batch.len() })
+        }
+    }
+
+    fn dropped() -> u64 { std.sync.Shared.with_mutex(queue, { q => q.dropped }) }
+}
+
+/// External ids need not be hex, so anything else is hashed to keep parent links intact.
+fn otlp_trace_id(id: str) -> Option<std.log.TraceId> {
+    let known = std.log.TraceId.from_hex(id)
+    if known is .Some { known } else { std.log.TraceId.from_u64s(1, std.hash.xxh64(id, 0) | 1) }
+}
+
+fn otlp_span_id(id: str) -> Option<std.log.SpanId> {
+    let known = std.log.SpanId.from_hex(id)
+    if known is .Some { known } else { std.log.SpanId.from_u64(std.hash.xxh64(id, 0) | 1) }
+}
+
+fn otlp_attributes(attrs: Option<std.json.Value>) -> Vec<otel.Attribute> {
+    let out: Vec<otel.Attribute> = []
+    let .Some(v) = attrs else { return out }
+    let .Object { keys, values } = v else { return out }
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        match values.get(i) {
+            .Bool { value } => out.push(otel.Attribute.bool(key, value)),
+            .Str { value } => out.push(otel.Attribute.str(key, value)),
+            .Null => {},
+            .Number { .. } => out.push(number_attribute(key, values.get(i))),
+            other => out.push(otel.Attribute.str(key, std.json.encode(other))),
+        }
+    }
+    out
+}
+
+fn number_attribute(key: str, value: std.json.Value) -> otel.Attribute {
+    if value.as_i64() is .Some(n) { otel.Attribute.int(key, n) } else { otel.Attribute.float(key, value.as_f64() ?? 0.0) }
+}
+
+/// Vision spans as OTLP spans; a trace without spans becomes one server span.
+pub fn to_otlp_spans(t: Trace) -> Vec<otel.SpanData> {
+    let out: Vec<otel.SpanData> = []
+    let .Some(trace_id) = otlp_trace_id(t.id) else { return out }
+    let status = if t.error() is .Some(text) { otel.SpanStatus.error(text) } else { otel.SpanStatus.unset() }
+    let spans = t.spans.clone()
+    if spans.is_empty() {
+        spans.push(Span {
+            id: t.id.clone(),
+            trace_id: t.id.clone(),
+            name: "${t.method} ${t.path}",
+            start_time: t.timestamp,
+            duration: t.duration,
+        })
+    }
+    for s in spans {
+        let .Some(span_id) = otlp_span_id(s.id) else { continue }
+        // The parent of the first span is in another service when the caller sent a `traceparent`.
+        let is_root = out.is_empty()
+        let began = std.u64.saturating_mul(s.start_time, 1_000_000)
+        let lasted = if s.duration is .Some(ms) { (ms * 1_000_000.0).to_u64() }
+            else { std.u64.saturating_mul(std.u64.saturating_sub(s.end_time ?? 0, s.start_time), 1_000_000) }
+        out.push(otel.SpanData {
+            context: otel.TraceContext { span: std.log.SpanContext { trace_id, span_id, flags: 1 } },
+            parent_span_id: if s.parent_id is .Some(p) { otlp_span_id(p) } else { .None },
+            name: s.name.clone(),
+            kind: if !is_root { .Internal } else if t.method == "JOB" { .Consumer } else { .Server },
+            start_time_unix_nano: began,
+            end_time_unix_nano: std.u64.saturating_add(began, lasted),
+            attributes: otlp_attributes(s.attributes),
+            status: if is_root { status.clone() } else { otel.SpanStatus.unset() },
+        })
+    }
+    out
+}

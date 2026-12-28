@@ -1,0 +1,15 @@
+/// Mail to customers. It only listens: nothing calls it.
+namespace app.notifications
+
+pub layer Mailer: vision.queue.EventHandler needs { vision.queue.EventHandler, vision.Telemetry } {
+    fn on_event(message: vision.queue.EventMessage) fails { vision.queue.JobError } {
+        if message.topic == app.orders.CREATED {
+            let order = message.decode<app.orders.Order>()?
+            vision.core.span("notifications.mail", { =>
+                vision.core.log("debug", "rendering the confirmation")
+                vision.core.log("info", "mail about ${order.id} to ${order.email}")
+            })
+        }
+        vision.queue.EventHandler.on_event(message)?
+    }
+}

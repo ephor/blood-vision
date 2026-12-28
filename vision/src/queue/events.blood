@@ -1,0 +1,139 @@
+namespace vision.queue
+
+@derive(std.Json, Eq, Show)
+pub struct EventMessage {
+    @std.Json(rename_all: "camelCase") pub id: u64,
+    pub topic: str,
+    pub payload: str,
+    pub attempt: u32 = 0,
+    /// Epoch milliseconds before which the message must not be delivered.
+    pub not_before: u64 = 0,
+    /// The route or job that emitted it, and the trace that did so.
+    pub source: str = "",
+    pub trace_id: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TopicStats {
+    @std.Json(rename_all: "camelCase") pub topic: str,
+    pub pending: u64 = 0,
+    pub completed: u64 = 0,
+    pub failed: u64 = 0,
+    pub last_error: Option<str> = .None,
+    /// Every route or job that has emitted to the topic.
+    pub sources: Vec<str> = [],
+}
+
+/// Why a handler gave up. The message is retried until its attempts run out.
+@derive(Eq, Show)
+pub struct JobError { pub message: str }
+
+/// The queue could not store a message.
+@derive(Eq, Show)
+pub struct QueueError { pub message: str }
+
+impl http.Status for QueueError {
+    fn status(_e: Self) -> u16 { 503 }
+}
+
+/// A message queue. `vision.sqlite.Events` keeps it in a file.
+pub service Events {
+    /// Stores `message`, whose `id` is ignored, and returns its id.
+    fn push(message: EventMessage) -> u64 fails { QueueError }
+    /// Takes the oldest message that is due at `now_ms`.
+    fn take(now_ms: u64) -> Option<EventMessage>
+    fn complete(message: EventMessage)
+    /// Puts the message back for `retry_at`, or counts it as failed when that is `.None`.
+    fn reject(message: EventMessage, error: str, retry_at: Option<u64>)
+    fn stats() -> Vec<TopicStats>
+}
+
+/// The application's subscribers. Several layers can subscribe: each one also `needs` this service
+/// and ends by calling `EventHandler.on_event(message)?`, which passes the message to the next. A
+/// failure in any of them retries the message for all.
+pub service EventHandler {
+    fn on_event(message: EventMessage) fails { JobError }
+}
+
+pub layer EventHandler.None: EventHandler {
+    fn on_event(_message: EventMessage) fails { JobError } {}
+}
+
+struct EventState {
+    next_id: u64,
+    waiting: Vec<EventMessage>,
+    topics: Vec<TopicStats>,
+}
+
+fn topic_index(mut s: EventState, topic: str) -> u64 {
+    if s.topics.find_index({ t => t.topic == topic }) is .Some(i) { return i }
+    s.topics.push(TopicStats { topic: topic.clone() })
+    s.topics.len() - 1
+}
+
+pub layer Events.Memory: Events {
+    let state: std.sync.Shared<std.sync.Mutex<EventState>> =
+        std.sync.Shared.new_mutex(EventState { next_id: 1, waiting: [], topics: [] })
+
+    fn push(message: EventMessage) -> u64 {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            let id = s.next_id
+            s.next_id += 1
+            let at = topic_index(mut s, message.topic)
+            s.topics[at].pending += 1
+            if !message.source.is_empty() && !s.topics[at].sources.contains(message.source) { s.topics[at].sources.push(message.source.clone()) }
+            let kept = message.clone()
+            kept.id = id
+            s.waiting.push(move kept)
+            id
+        })
+    }
+
+    fn take(now_ms: u64) -> Option<EventMessage> {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            let .Some(i) = s.waiting.find_index({ m => m.not_before <= now_ms }) else { return .None }
+            let found = s.waiting[i].clone()
+            s.waiting = [m.clone() for m in s.waiting if m.id != found.id]
+            .Some(move found)
+        })
+    }
+
+    fn complete(message: EventMessage) {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            let at = topic_index(mut s, message.topic)
+            s.topics[at].pending = std.u64.saturating_sub(s.topics[at].pending, 1)
+            s.topics[at].completed += 1
+        })
+    }
+
+    fn reject(message: EventMessage, error: str, retry_at: Option<u64>) {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            let at = topic_index(mut s, message.topic)
+            s.topics[at].last_error = .Some(error.clone())
+            if retry_at is .Some(when) {
+                let again = message.clone()
+                again.attempt += 1
+                again.not_before = when
+                s.waiting.push(move again)
+            } else {
+                s.topics[at].pending = std.u64.saturating_sub(s.topics[at].pending, 1)
+                s.topics[at].failed += 1
+            }
+        })
+    }
+
+    fn stats() -> Vec<TopicStats> { std.sync.Shared.with_mutex(state, { s => s.topics.clone() }) }
+}
+
+/// Queues `payload` as JSON, linked to the current trace, and returns the message id.
+pub fn emit<T: std.Json>(topic: str, payload: T) -> u64 needs { Events, vision.core.Current } fails { QueueError } {
+    Events.push(EventMessage {
+        id: 0, topic: topic.clone(), payload: std.json.encode(payload),
+        source: vision.core.Current.source(), trace_id: vision.core.Current.trace_id(),
+    })?
+}
+
+/// Decodes the payload that [[emit]] encoded.
+pub fn EventMessage.decode<T: std.Json>(m: EventMessage) -> T fails { JobError } {
+    std.json.decode<T>(m.payload) ?? fail JobError { message: "payload of ${m.topic} does not match its type" }
+}

@@ -2,3 +2,5 @@
 target/
 *.lock.tmp
 .DS_Store
+dashboard/dist/
+vision.db*

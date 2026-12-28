@@ -1,0 +1,37 @@
+namespace vision.http
+
+pub layer Cors(move cfg: http.CorsConfig): http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.cors_preflight(cfg) is .Some(answer) { return answer }
+        let res = http.App.handle(mut req)
+        req.apply_cors(mut res, cfg)
+        res
+    }
+}
+
+/// Lets pages on this machine call the application, the dashboard's API page above all. Other
+/// origins get no CORS headers.
+pub layer LocalCors: http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let origin = req.header("Origin") ?? ""
+        if !is_local(origin) { return http.App.handle(mut req) }
+        let cfg = http.CorsConfig { allow_origins: [origin], allow_headers: "*, Authorization" }
+        if req.cors_preflight(cfg) is .Some(answer) { return answer }
+        let res = http.App.handle(mut req)
+        req.apply_cors(mut res, cfg)
+        res
+    }
+}
+
+fn is_local(origin: str) -> bool {
+    for host in ["http://localhost", "http://127.0.0.1"] {
+        if origin == host || origin.starts_with("$host:") { return true }
+    }
+    false
+}

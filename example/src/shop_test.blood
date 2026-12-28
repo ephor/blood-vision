@@ -1,0 +1,59 @@
+namespace app
+
+bundle Bench = { std.sys.Clock.Test, std.sys.Random.Fixed, vision.Dev, vision.core.Settings.Dev }
+
+/// A provider that is always down, in place of `Payments.Live`.
+layer NoMoney: app.payments.Payments {
+    fn charge(_email: str, _cents: u64) -> app.payments.Charge fails { app.payments.Declined } {
+        fail app.payments.Declined { reason: "test" }
+    }
+}
+
+fn order(quantity: u32) -> http.TestReq {
+    http.TestReq.post("/orders").body_json("{\"email\":\"ada@example.com\",\"sku\":\"mug\",\"quantity\":$quantity}")
+}
+
+fn newest() -> vision.core.Trace needs { vision.core.Store } { vision.core.Store.traces(vision.core.TraceFilter {})[0].clone() }
+
+test "one order is one trace through three services, and every log knows its span" {
+    provide { Bench, Services, Shop.Http.App, vision.http.ErrorHandler, vision.http.Trace } {
+        assert http.call_req(order(2)).status == 201
+        let t = newest()
+        assert [s.name.clone() for s in t.spans] == ["http.request", "orders.create", "inventory.reserve", "payments.charge"]
+        let of_payments = [l.message.clone() for l in t.logs if l.span_id == .Some(t.spans[3].id.clone())]
+        assert of_payments.len() == 2 && of_payments[0] == "charging 2400 cents to ada@example.com"
+        let event = std.json.encode(t.metadata)
+        for key in ["request", "inventory", "payment", "order"] { assert event.contains("\"$key\":") }
+        assert vision.queue.work_events() == 1
+        assert [s.name.clone() for s in newest().spans].contains("payments.receipt")
+        assert [s.name.clone() for s in newest().spans].contains("notifications.mail")
+    }
+}
+
+test "a declined payment puts the stock back" {
+    provide {
+        Bench, Ids.PerRun, app.inventory.Inventory.Live, NoMoney, app.orders.Orders.Live, Shop.Live, Shop.Http.App,
+        vision.http.ErrorHandler, vision.http.Trace,
+    } {
+        assert http.call_req(order(3)).status == 402
+        assert app.inventory.Inventory.stock("mug").left == 10
+        assert vision.queue.Events.stats().is_empty()
+        assert http.call_req(order(11)).status == 409
+    }
+}
+
+test "the dashboard learns who calls whom from the traces" {
+    provide { Bench, Services, Shop.Http.App, vision.http.ErrorHandler, vision.http.Trace } {
+        vision.core.register_api(Shop.Http.contract(), [app.orders.Orders.Http.contract(), app.inventory.Inventory.Http.contract()])
+        assert http.call_req(order(2)).status == 201
+        assert vision.queue.work_events() == 1
+        let seen = ["${c.kind} ${c.caller} -> ${c.service}.${c.action}" for c in vision.core.calls(
+            vision.core.Store.traces(vision.core.TraceFilter {}), vision.core.Registry.routes(),
+        )]
+        assert seen.len() == 4
+        for call in [
+            "service Orders -> Inventory.reserve", "service Orders -> payments.charge",
+            "event order.created -> payments.receipt", "event order.created -> notifications.mail",
+        ] { assert seen.contains(call) }
+    }
+}

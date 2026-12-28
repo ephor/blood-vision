@@ -1,0 +1,41 @@
+/// The shop: which services it has, where they are mounted, and how it starts for local work.
+namespace app
+
+@derive(http.Api)
+pub service Shop {
+    @http.mount(path: "/")
+    fn orders(mut at: http.At<app.orders.Orders.Http.Routes>) -> http.Response
+    @http.mount(path: "/inventory")
+    fn inventory(mut at: http.At<app.inventory.Inventory.Http.Routes>) -> http.Response
+}
+
+pub layer Shop.Live: Shop needs { app.orders.Orders, app.inventory.Inventory } {
+    fn orders(mut at: http.At<app.orders.Orders.Http.Routes>) -> http.Response { app.orders.Orders.Http.handle(mut at) }
+    fn inventory(mut at: http.At<app.inventory.Inventory.Http.Routes>) -> http.Response { app.inventory.Inventory.Http.handle(mut at) }
+}
+
+/// Every service and every subscriber. A new one is added here, `app.prod` picks it up as well.
+pub bundle Services = {
+    Ids.PerRun, app.inventory.Inventory.Live, app.payments.Payments.Live, app.orders.Orders.Live, Shop.Live,
+    vision.queue.NoJobs, app.inventory.Restock, app.payments.Receipts, app.notifications.Mailer,
+}
+
+/// Schedules the jobs and serves the shop until the process stops.
+pub fn start() needs {
+    http.App, vision.Telemetry, vision.core.Registry, vision.core.Exporter,
+    vision.queue.Events, vision.queue.EventHandler, vision.queue.Cron, vision.queue.CronHandler, std.tasks.Tasks,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Env,
+} fails { std.sys.IoError, http.RouteConflict, vision.queue.InvalidCron } {
+    vision.queue.every("restock", 60_000)?
+    vision.serve(Shop.Http.contract(), [app.orders.Orders.Http.contract(), app.inventory.Inventory.Http.contract()])?
+}
+
+pub fn main() fails { std.sys.IoError, std.os.Errno, http.RouteConflict, vision.queue.InvalidCron } {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, vision.Dev, vision.core.Feed.Console, vision.core.Settings.Named("shop"),
+        Services, Shop.Http.App,
+        vision.http.ErrorHandler, vision.http.LocalCors, vision.http.Trace,
+    } {
+        start()?
+    }
+}

@@ -1,0 +1,11 @@
+Package {
+    name: "vision"
+    caps: [.Clock, .Net, .Stdio, .Fs, .Process, .Random, .Scheduler, .Env]
+    test_caps: [.Clock, .Net, .Stdio, .Fs, .Process, .Random, .Scheduler, .Env]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "ratelimit", source: .Blood, caps: [] }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+    ]
+}

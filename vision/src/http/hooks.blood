@@ -1,0 +1,59 @@
+namespace vision.http
+
+/// Steps around a handler. A layer implements the ones it wants; the rest do nothing.
+///
+/// For one request the order is `on_request`, `before_handle`, the handler, `after_handle`,
+/// `on_error`, `finished`. A response from the first two answers at once, skipping the handler
+/// and `after_handle`.
+pub service Hooks {
+    /// Sees every request, including those no route matches.
+    fn on_request(mut _req: http.Request) -> Option<http.Response> { .None }
+    /// Sees requests that matched a route.
+    fn before_handle(mut _req: http.Request) -> Option<http.Response> { .None }
+    /// May replace what the handler answered.
+    fn after_handle(_req: http.Request, move res: http.Response) -> http.Response { res }
+    /// May replace an answer with status 400 or above, wherever it came from.
+    fn on_error(_req: http.Request, move res: http.Response) -> http.Response { res }
+    /// Sees the final answer just before it is sent.
+    fn finished(_req: http.Request, _res: http.Response) {}
+}
+
+/// Runs the nearest `Hooks` on every request. For a second set, nest another `provide`
+/// holding its `Hooks` and its `Lifecycle` or `Guard`.
+pub layer Lifecycle: http.App needs { http.App, Hooks, Locals } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { run_hooks(mut req) }
+}
+
+/// Runs the nearest `Hooks` only on routes at or below `prefix`, such as `/admin`.
+pub layer Guard(move prefix: str): http.App needs { http.App, Hooks, Locals } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    // The matched pattern decides, not the raw path, which may be percent-encoded.
+    fn handle(mut req: http.Request) -> http.Response {
+        let pattern = if req.route_pattern() is .Some(p) { p.to_owned() } else { return http.App.handle(mut req) }
+        if covers(prefix, pattern) { run_hooks(mut req) } else { http.App.handle(mut req) }
+    }
+}
+
+fn covers(prefix: str, pattern: str) -> bool {
+    let base = if prefix.ends_with("/") { prefix[0..prefix.len() - 1].clone() } else { prefix.clone() }
+    pattern == base || pattern.starts_with("$base/")
+}
+
+fn run_hooks(mut req: http.Request) -> http.Response needs { http.App, Hooks, Locals } {
+    Locals.enter()
+    defer Locals.leave()
+    let res = answer(mut req)
+    if res.status >= 400 { res = Hooks.on_error(req, move res) }
+    Hooks.finished(req, res)
+    res
+}
+
+fn answer(mut req: http.Request) -> http.Response needs { http.App, Hooks } {
+    if Hooks.on_request(mut req) is .Some(early) { return early }
+    if req.route_pattern() is .None { return http.App.handle(mut req) }
+    if Hooks.before_handle(mut req) is .Some(early) { return early }
+    let res = http.App.handle(mut req)
+    Hooks.after_handle(req, move res)
+}

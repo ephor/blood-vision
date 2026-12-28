@@ -1,0 +1,57 @@
+namespace vision.tests
+
+fn messages(filter: vision.core.LogFilter) -> Vec<str> needs { vision.core.Store } {
+    [e.message.clone() for e in vision.core.Store.logs(filter)]
+}
+
+test "logs filter by level, text and trace, newest first" {
+    provide { Core } {
+        vision.core.log("info", "started")
+        vision.core.Current.begin("GET", "/a", "root", .None)
+        let id = vision.core.Current.trace_id()
+        vision.core.log("warn", "slow query")
+        vision.core.log("error", "query failed")
+        let _ = vision.core.Current.finish(.Some(500))
+        vision.core.log("info", "stopped")
+
+        assert messages(vision.core.LogFilter {}) == ["stopped", "query failed", "slow query", "started"]
+        assert messages(vision.core.LogFilter { level: .Some("error") }) == ["query failed"]
+        assert messages(vision.core.LogFilter { search: .Some("query") }) == ["query failed", "slow query"]
+        assert messages(vision.core.LogFilter { trace_id: .Some(id.clone()) }) == ["query failed", "slow query"]
+        assert messages(vision.core.LogFilter { level: .Some("warn"), search: .Some("failed") }).is_empty()
+        assert messages(vision.core.LogFilter { limit: 1 }) == ["stopped"]
+        assert vision.core.Store.logs(vision.core.LogFilter { search: .Some("started") })[0].trace_id is .None
+    }
+}
+
+test "the logs API filters, limits and clears" {
+    provide {
+        Core, vision.queue.Events.Memory, vision.queue.Cron.Memory, http.SseHub.None, std.sys.SystemProcess, std.sys.MemFs,
+        vision.dashboard.Api.Live(""), vision.dashboard.Api.Http.App, vision.dashboard.Site,
+    } {
+        for n in ["one", "two words", "three"] { vision.core.log(if n == "one" { "error" } else { "info" }, n) }
+        let all = http.call_exchange(http.TestReq.get("/api/logs")).json<Vec<vision.core.LogEntry>>()?
+        assert all.len() == 3 && all[0].message == "three"
+        let errors = http.call_exchange(http.TestReq.get("/api/logs?level=error")).json<Vec<vision.core.LogEntry>>()?
+        assert errors.len() == 1 && errors[0].message == "one"
+        let found = http.call_exchange(http.TestReq.get("/api/logs?search=two%20words")).json<Vec<vision.core.LogEntry>>()?
+        assert found.len() == 1
+        assert http.call_exchange(http.TestReq.get("/api/logs?limit=2")).json<Vec<vision.core.LogEntry>>()?.len() == 2
+        assert http.call_exchange(http.TestReq.delete("/api/logs")).status == 204
+        assert messages(vision.core.LogFilter {}).is_empty()
+    }
+}
+
+test "a log line is published to open dashboards" {
+    let conn = http.ConnId { slot: 0, gen: 1 }
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, vision.core.Dev, http.SseHub.Memory(http.SseHubConfig {}), vision.core.Feed.Memory,
+    } {
+        assert http.SseHub.subscribe(conn, vision.core.FEED_TOPIC)
+        vision.core.log("info", "hello")
+        vision.core.forward_feed()
+        let sent = http.SseHub.drain_pending()
+        assert sent.len() == 1 && sent[0].frame.event == "log.entry"
+        assert sent[0].frame.data.contains("\"message\":\"hello\"")
+    }
+}

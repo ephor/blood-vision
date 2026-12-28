@@ -1,0 +1,23 @@
+namespace vision.sqlite
+
+/// Makes the tables on first use; the layers call it when they start.
+fn create_tables() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("
+        CREATE TABLE IF NOT EXISTS vision_traces(
+            seq INTEGER PRIMARY KEY, id TEXT NOT NULL, at INTEGER NOT NULL, method TEXT NOT NULL, path TEXT NOT NULL,
+            status INTEGER, duration REAL, body TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS vision_traces_id ON vision_traces(id);
+        CREATE TABLE IF NOT EXISTS vision_logs(
+            seq INTEGER PRIMARY KEY, level TEXT NOT NULL, message TEXT NOT NULL, trace_id TEXT, body TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS vision_events(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT NOT NULL, payload TEXT NOT NULL, attempt INTEGER NOT NULL,
+            not_before INTEGER NOT NULL, source TEXT NOT NULL, trace_id TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS vision_events_due ON vision_events(not_before, id);
+        CREATE TABLE IF NOT EXISTS vision_topics(
+            topic TEXT PRIMARY KEY, completed INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0, last_error TEXT);
+        CREATE TABLE IF NOT EXISTS vision_sources(topic TEXT NOT NULL, source TEXT NOT NULL, PRIMARY KEY(topic, source));
+    ")?
+}
+
+/// SQLite integers are signed; times and ids here stay far below the limit.
+fn whole(n: u64) -> i64 { std.num.min<u64>(n, 9_223_372_036_854_775_807).to_i64() }

@@ -1,0 +1,68 @@
+namespace vision.http
+
+struct Scope { depth: u64, values: Map<str, std.json.Value> }
+
+/// Values that live for one request, so that a hook can hand its handler the current user.
+/// `Lifecycle` and `Guard` open the scope; the outermost one clears it. Like `Current`, it
+/// follows the thread, not work moved into a `fork`.
+pub shareable service Locals {
+    fn enter()
+    fn leave()
+    /// Does nothing outside a request.
+    fn set(key: str, value: std.json.Value)
+    fn get(key: str) -> Option<std.json.Value>
+}
+
+pub layer Locals.Memory: Locals {
+    let scopes: std.sync.Shared<std.sync.Mutex<Map<u64, Scope>>> = std.sync.Shared.new_mutex<Map<u64, Scope>>(Map.new())
+
+    fn enter() {
+        std.sync.Shared.with_mutex(scopes, { mut m =>
+            let scope = m.remove(std.perf.thread_id()) ?? Scope { depth: 0, values: Map.new() }
+            scope.depth += 1
+            m.insert(std.perf.thread_id(), move scope)
+        })
+    }
+
+    fn leave() {
+        std.sync.Shared.with_mutex(scopes, { mut m =>
+            if m.remove(std.perf.thread_id()) is .Some(scope) {
+                if scope.depth > 1 {
+                    let outer = scope.clone()
+                    outer.depth -= 1
+                    m.insert(std.perf.thread_id(), move outer)
+                }
+            }
+        })
+    }
+
+    fn set(key: str, value: std.json.Value) {
+        std.sync.Shared.with_mutex(scopes, { mut m =>
+            if m.remove(std.perf.thread_id()) is .Some(scope) {
+                let next = scope.clone()
+                next.values.insert(key.clone(), value.clone())
+                m.insert(std.perf.thread_id(), move next)
+            }
+        })
+    }
+
+    fn get(key: str) -> Option<std.json.Value> {
+        std.sync.Shared.with_mutex(scopes, { m =>
+            if m.get_view(std.perf.thread_id()) is .Some(scope) {
+                if scope.values.get_view(key) is .Some(value) { .Some(value.to_owned()) } else { .None }
+            } else { .None }
+        })
+    }
+}
+
+/// Keeps `value` under `key` until the request ends.
+pub fn put_local<T: std.Json>(key: str, value: T) needs { Locals } {
+    Locals.set(key, std.json.decode<std.json.Value>(std.json.encode(value)) ?? std.json.Value.Null)
+}
+
+/// The value kept under `key`, or `None` when it is missing or not a `T`.
+pub fn local<T: std.Json>(key: str) -> Option<T> needs { Locals } {
+    let found = Locals.get(key) ?? return .None
+    let value = std.json.decode<T>(std.json.encode(found)) catch { _ => return .None }
+    .Some(value)
+}

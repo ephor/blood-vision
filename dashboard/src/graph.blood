@@ -1,0 +1,220 @@
+namespace panel
+
+@derive(Copy, Eq)
+enum Kind {
+    Gate, Api, Inner, PubSub, Cron
+    /// Keeps room for a line that passes a column.
+    Lane
+}
+
+/// `base` is the path that all endpoints of a service start with; `rows` hold what follows it.
+struct Node { kind: Kind, title: str, base: str = "", rows: Vec<str> = [] }
+
+/// A line between nodes of `Graph.columns[column]` and the next column. The arrow points right
+/// when `forth`, and left when `back`.
+@derive(Eq, Show)
+struct Wire { column: u64, from: u64, to: u64, forth: bool, back: bool }
+
+struct Graph { columns: Vec<Vec<Node>>, wires: Vec<Wire> }
+
+struct Edge { from: u64, to: u64, forth: bool = true, back: bool = false }
+
+const NODE_ROWS: u64 = 5
+
+/// What all `paths` start with, in whole segments; each path keeps at least its last one.
+fn base_path(paths: Vec<str>) -> str {
+    if paths.len() < 2 { return "" }
+    let first = [s.clone() for s in paths[0].split("/")]
+    let same = first.len() - 1
+    for path in paths {
+        let parts = path.split("/")
+        same = std.num.min<u64>(same, parts.len() - 1)
+        for i in 0..same { if parts[i] != first[i] { same = i; break } }
+    }
+    let out = ""
+    for i in 1..same { out = "$out/${first[i]}" }
+    out
+}
+
+fn base_of(routes: Vec<Route>, service: str) -> str { base_path([r.path.clone() for r in routes if r.service == service]) }
+
+fn tail_of(path: str, base: str) -> str { path[base.len()..path.len()].clone() }
+
+/// `text` in lines of at most `limit` characters, broken in front of a `/` or after a space where possible.
+fn fold(text: str, limit: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let rest = text.clone()
+    while rest.len() > limit {
+        let cut = limit
+        for i in 1..limit + 1 { if rest.byte(i) == '/' || rest.byte(i - 1) == ' ' { cut = i } }
+        while cut > 1 && !ui.utf8_is_lead(rest.byte(cut)) { cut -= 1 }
+        out.push(rest[0..cut].clone())
+        rest = rest[cut..rest.len()].clone()
+    }
+    out.push(move rest)
+    out
+}
+
+fn cut_rows(mut n: Node) {
+    let count = n.rows.len()
+    if count <= NODE_ROWS { return }
+    n.rows = [n.rows[j].clone() for j in 0..NODE_ROWS - 1]
+    n.rows.push("${count - NODE_ROWS + 1} more")
+}
+
+/// Routes grouped by service, cut after `NODE_ROWS` endpoints each.
+fn service_nodes(routes: Vec<Route>) -> Vec<Node> {
+    let out: Vec<Node> = []
+    for r in routes {
+        let base = base_of(routes, r.service)
+        let row = "${r.method} ${tail_of(r.path, base)}"
+        let known = false
+        for i in 0..out.len() { if out[i].title == r.service { out[i].rows.push(row.clone()); known = true } }
+        if !known { out.push(Node { kind: .Api, title: r.service.clone(), base, rows: [row] }) }
+    }
+    for i in 0..out.len() { cut_rows(mut out[i]) }
+    out
+}
+
+/// The nodes of the map: the gateway, services with endpoints, services only seen in traces, then queues.
+fn map_nodes(m: Model) -> Vec<Node> {
+    let out: Vec<Node> = [Node { kind: .Gate, title: "gateway" }]
+    for n in service_nodes(m.routes) { out.push(n.clone()) }
+    for c in m.calls {
+        let known = false
+        for i in 0..out.len() {
+            if out[i].title != c.service { continue }
+            known = true
+            if out[i].kind == Kind.Inner && !out[i].rows.contains(c.action) { out[i].rows.push(c.action.clone()) }
+        }
+        if !known { out.push(Node { kind: .Inner, title: c.service.clone(), rows: [c.action.clone()] }) }
+    }
+    for i in 0..out.len() { if out[i].kind == Kind.Inner { cut_rows(mut out[i]) } }
+    if !m.queues.events.is_empty() { out.push(Node { kind: .PubSub, title: "Pub/Sub", rows: [t.topic.clone() for t in m.queues.events] }) }
+    if !m.queues.cron.is_empty() { out.push(Node { kind: .Cron, title: "Cron Jobs", rows: [j.name.clone() for j in m.queues.cron] }) }
+    out
+}
+
+/// Which of `services` declares the endpoint in `source`, such as `POST /users`.
+fn emitter(services: Vec<str>, routes: Vec<Route>, source: str) -> Option<u64> {
+    let parts = source.split(" ")
+    if parts.len() != 2 { return .None }
+    for r in routes {
+        if r.method != parts[0] || (r.path != parts[1] && !path_matches(r.path, parts[1])) { continue }
+        for i in 0..services.len() { if services[i] == r.service { return .Some(i) } }
+    }
+    .None
+}
+
+fn place_of(names: Vec<str>, name: str) -> Option<u64> {
+    for i in 0..names.len() { if names[i] == name { return .Some(i) } }
+    .None
+}
+
+fn find_node(nodes: Vec<Node>, kind: Kind) -> Option<u64> {
+    for i in 0..nodes.len() { if nodes[i].kind == kind { return .Some(i) } }
+    .None
+}
+
+fn reaches(edges: Vec<Edge>, count: u64, from: u64, to: u64) -> bool {
+    let seen = [i == from for i in 0..count]
+    for _ in 0..count { for e in edges { if seen[e.from] { seen[e.to] = true } } }
+    seen[to]
+}
+
+/// Adds a line. One that would close a circle is stored the other way round, with its arrow at the start.
+fn connect(mut edges: Vec<Edge>, count: u64, from: u64, to: u64) {
+    if from == to { return }
+    for i in 0..edges.len() {
+        if edges[i].from == from && edges[i].to == to { edges[i].forth = true; return }
+        if edges[i].from == to && edges[i].to == from { edges[i].back = true; return }
+    }
+    if reaches(edges, count, to, from) { edges.push(Edge { from: to, to: from, forth: false, back: true }) }
+    else { edges.push(Edge { from, to }) }
+}
+
+fn map_edges(m: Model, nodes: Vec<Node>) -> Vec<Edge> {
+    let out: Vec<Edge> = []
+    let titles = [n.title.clone() for n in nodes]
+    for i in 0..nodes.len() { if nodes[i].kind == Kind.Api { connect(mut out, nodes.len(), 0, i) } }
+    for from_queue in [false, true] {
+        for c in m.calls {
+            if (c.kind != "service") != from_queue { continue }
+            let caller = if c.kind == "event" { find_node(nodes, Kind.PubSub) } else if c.kind == "cron" { find_node(nodes, Kind.Cron) } else { place_of(titles, c.caller) }
+            if caller is .Some(a) { if place_of(titles, c.service) is .Some(b) { connect(mut out, nodes.len(), a, b) } }
+        }
+        if from_queue { continue }
+        if find_node(nodes, Kind.PubSub) is .Some(queue) {
+            for t in m.queues.events { for source in t.sources { if emitter(titles, m.routes, source) is .Some(i) { connect(mut out, nodes.len(), i, queue) } } }
+        }
+    }
+    out
+}
+
+/// The column of every node: one further right than the last of its callers.
+fn levels(nodes: Vec<Node>, edges: Vec<Edge>) -> Vec<u64> {
+    let out: Vec<u64> = [if n.kind == Kind.Gate { 0 } else { 1 } for n in nodes]
+    for _ in 0..nodes.len() { for e in edges { out[e.to] = std.num.max<u64>(out[e.to], out[e.from] + 1) } }
+    out
+}
+
+/// Orders column `at` by the middle of the nodes that lead to it, so that fewer lines cross.
+fn untangle(mut g: Graph, at: u64) {
+    let count = g.columns[at].len()
+    let middle: Vec<f32> = []
+    for i in 0..count {
+        let sum: f32 = 0.0
+        let n: f32 = 0.0
+        for w in g.wires { if w.column + 1 == at && w.to == i { sum += w.from.to_f32(); n += 1.0 } }
+        middle.push(if n > 0.0 { sum / n } else { 1000.0 })
+    }
+    let place: Vec<u64> = []
+    for i in 0..count {
+        let before: u64 = 0
+        for j in 0..count { if middle[j] < middle[i] || (middle[j] == middle[i] && j < i) { before += 1 } }
+        place.push(before)
+    }
+    let old = g.columns[at].clone()
+    for i in 0..count { g.columns[at][place[i]] = old[i].clone() }
+    for i in 0..g.wires.len() {
+        if g.wires[i].column + 1 == at { g.wires[i].to = place[g.wires[i].to] }
+        if g.wires[i].column == at { g.wires[i].from = place[g.wires[i].from] }
+    }
+}
+
+fn graph(m: Model) -> Graph {
+    let nodes = map_nodes(m)
+    let edges = map_edges(m, nodes)
+    let level = levels(nodes, edges)
+    let last: u64 = 0
+    for l in level { last = std.num.max<u64>(last, l) }
+    let g = Graph { columns: [[] for _ in 0..last + 1], wires: [] }
+    let slot: Vec<u64> = []
+    for i in 0..nodes.len() {
+        slot.push(g.columns[level[i]].len())
+        g.columns[level[i]].push(nodes[i].clone())
+    }
+    for e in edges {
+        let from = slot[e.from]
+        for column in level[e.from]..level[e.to] {
+            let arrives = column + 1 == level[e.to]
+            let to = if arrives { slot[e.to] } else { g.columns[column + 1].len() }
+            if !arrives { g.columns[column + 1].push(Node { kind: .Lane, title: "" }) }
+            g.wires.push(Wire { column, from, to, forth: e.forth && arrives, back: e.back && column == level[e.from] })
+            from = to
+        }
+    }
+    for at in 2..g.columns.len() { untangle(mut g, at) }
+    g
+}
+
+/// The calls between services as sentences, such as `Orders calls Inventory: reserve, release`.
+fn call_lines(calls: Vec<Call>) -> Vec<str> {
+    let heads: Vec<str> = []
+    let actions: Vec<Vec<str>> = []
+    for c in calls {
+        let head = if c.kind == "service" { "${c.caller} calls ${c.service}" } else { "${c.kind} ${c.caller} runs ${c.service}" }
+        if place_of(heads, head) is .Some(i) { actions[i].push(c.action.clone()) } else { heads.push(head); actions.push([c.action.clone()]) }
+    }
+    ["${heads[i]}: ${joined(actions[i])}" for i in 0..heads.len()]
+}

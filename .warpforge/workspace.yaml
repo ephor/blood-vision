@@ -1,0 +1,13 @@
+# .warpforge/workspace.yaml — Warpforge project configuration
+name: blood-vision
+
+services:
+  app:
+    command: PATH="$HOME/.blood/bin:$PATH" blood run app.main
+    port: 3000
+    # env:
+    #   DATABASE_URL: postgres://localhost:${db.port}/mydb
+    # healthcheck:
+    #   url: http://localhost:${app.port}/api/health
+    #   interval: 5s
+

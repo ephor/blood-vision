@@ -1,0 +1,28 @@
+namespace vision.dashboard
+
+struct Asset { file: str, content_type: str, gzip_base64: str }
+
+const ASSETS: [Asset; 10] = [
+    Asset { file: "index.html", content_type: "text/html; charset=utf-8", gzip_base64: INDEX_HTML },
+    Asset { file: "bridge.js", content_type: "text/javascript; charset=utf-8", gzip_base64: BRIDGE_JS },
+    Asset { file: "abi.js", content_type: "text/javascript; charset=utf-8", gzip_base64: ABI_JS },
+    Asset { file: "editor.js", content_type: "text/javascript; charset=utf-8", gzip_base64: EDITOR_JS },
+    Asset { file: "host.js", content_type: "text/javascript; charset=utf-8", gzip_base64: HOST_JS },
+    Asset { file: "render.js", content_type: "text/javascript; charset=utf-8", gzip_base64: RENDER_JS },
+    Asset { file: "trap.js", content_type: "text/javascript; charset=utf-8", gzip_base64: TRAP_JS },
+    Asset { file: "window.js", content_type: "text/javascript; charset=utf-8", gzip_base64: WINDOW_JS },
+    Asset { file: "ui.wgsl", content_type: "text/plain; charset=utf-8", gzip_base64: UI_WGSL },
+    Asset { file: "surface.wasm", content_type: "application/wasm", gzip_base64: SURFACE_WASM },
+]
+
+/// Asset `index`, still compressed: `embedded.blood` holds the output of `dashboard/build.sh`.
+fn asset(index: u64) -> http.Response {
+    if index >= ASSETS.len() { return http.Response.error_json(404, "not_found", "no such asset") }
+    let packed = std.enc.base64_decode_vec(std.bytes.of_str(ASSETS[index].gzip_base64), .Standard) catch { _ =>
+        return http.Response.error_json(500, "ui_broken", "run dashboard/build.sh")
+    }
+    http.Response.bytes(200, move packed)
+        .with_content_type(ASSETS[index].content_type)
+        .with_header("Content-Encoding", "gzip")
+        .with_header("Cache-Control", "no-cache")
+}

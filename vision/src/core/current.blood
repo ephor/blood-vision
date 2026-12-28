@@ -1,0 +1,260 @@
+namespace vision.core
+
+/// Where one thread works in a trace: the spans it has open, innermost last.
+struct Place {
+    trace: u64,
+    open: Vec<u64>,
+    began_ns: Vec<u64>,
+}
+
+struct Recording {
+    next: u64,
+    traces: Map<u64, Trace>,
+    /// By thread id. A pool thread may run another task while one waits, so places nest.
+    places: Map<u64, Vec<Place>>,
+}
+
+/// A place in a running trace to continue from in a `fork`.
+pub struct TracePoint { trace: u64, span: u64 }
+
+/// The trace being recorded on this thread. A `fork` runs elsewhere: carry the trace over with
+/// [[here]] and [[in_trace]].
+pub shareable service Current {
+    /// Starts a trace with a root span. `parent` continues an incoming `traceparent`.
+    fn begin(method: str, path: str, root: str, parent: Option<std.log.SpanContext>)
+    fn open_span(name: str)
+    fn close_span(error: Option<str>)
+    fn set_attribute(key: str, value: std.json.Value)
+    fn annotate(key: str, value: std.json.Value)
+    /// What [[Current.annotate]] stored under `key` in this trace.
+    fn context(key: str) -> Option<std.json.Value>
+    fn log(level: str, message: str) -> LogEntry
+    fn trace_id() -> str
+    /// The route or job being served, such as `POST /users`; empty outside a trace.
+    fn source() -> str
+    fn point() -> Option<TracePoint>
+    fn enter(point: TracePoint)
+    fn leave()
+    /// Closes every open span and hands the trace over.
+    fn finish(status: Option<u16>) -> Option<Trace>
+}
+
+fn thread_key() -> u64 { std.perf.thread_id() }
+
+fn wall_ms() -> u64 needs { std.sys.Clock } {
+    std.num.max<i64>(std.time.wall_ns() / 1_000_000, 0).to_u64()
+}
+
+fn close_top(mut t: Trace, mut p: Place, now_ns: u64, now_ms: u64, error: Option<str>) {
+    let at = p.open.pop() ?? return
+    let began = p.began_ns.pop() ?? now_ns
+    t.spans[at].end_time = .Some(now_ms)
+    t.spans[at].duration = .Some((now_ns - began).to_f64() / 1_000_000.0)
+    if error is .Some(text) {
+        let failed = with_member(t.spans[at].attributes, "error", .Bool { value: true })
+        t.spans[at].attributes = .Some(with_member(.Some(move failed), "error.message", .Str { value: text.clone() }))
+    }
+}
+
+fn member_of(object: Option<std.json.Value>, key: str) -> Option<std.json.Value> {
+    let .Some(o) = object else { return .None }
+    let value = o.get(key) ?? return .None
+    .Some(value.clone())
+}
+
+fn new_ids() -> std.sync.Shared<std.sync.Mutex<otel.IdGenerator>> needs { std.sys.Random } fails { std.os.Errno } {
+    std.sync.Shared.new_mutex(otel.IdGenerator.from_random()?)
+}
+
+fn Recording.push_place(mut r: Recording, p: Place) {
+    let key = thread_key()
+    let stack: Vec<Place> = if r.places.remove(key) is .Some(found) { found.clone() } else { [] }
+    stack.push(p.clone())
+    r.places.insert(key, move stack)
+}
+
+fn Recording.pop_place(mut r: Recording) -> Option<Place> {
+    let key = thread_key()
+    let .Some(found) = r.places.remove(key) else { return .None }
+    let stack = found.clone()
+    let top = stack.pop() ?? return .None
+    if !stack.is_empty() { r.places.insert(key, move stack) }
+    .Some(move top)
+}
+
+/// Runs `f` on the trace and place of this thread, if it has one.
+fn with_place(state: std.sync.Shared<std.sync.Mutex<Recording>>, f: |mut Trace, mut Place| -> ()) {
+    std.sync.Shared.with_mutex(state, { mut r =>
+        if r.pop_place() is .Some(place) {
+            let p = place.clone()
+            if r.traces.remove(p.trace) is .Some(found) {
+                let t = found.clone()
+                f(mut t, mut p)
+                r.traces.insert(p.trace, move t)
+            }
+            r.push_place(p)
+        }
+    })
+}
+
+fn mono_ns() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+
+fn Recording.running(r: Recording) -> Option<Trace> {
+    let stack = r.places.get(thread_key()) ?? return .None
+    if stack.is_empty() { return .None }
+    let trace = r.traces.get(stack[stack.len() - 1].trace) ?? return .None
+    .Some(trace.clone())
+}
+
+/// A copy of the trace this thread works in.
+fn running(state: std.sync.Shared<std.sync.Mutex<Recording>>) -> Option<Trace> {
+    std.sync.Shared.with_mutex(state, { mut r => r.running() })
+}
+
+fn source_of(t: Trace) -> str {
+    if t.method == "JOB" { return t.path.clone() }
+    match member_of(t.spans[0].attributes, "http.route") {
+        .Some(.Str { value }) => "${t.method} $value",
+        _ => "${t.method} ${t.path}",
+    }
+}
+
+pub layer Current.Memory: Current needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let state: std.sync.Shared<std.sync.Mutex<Recording>> =
+        std.sync.Shared.new_mutex(Recording { next: 1, traces: Map.new(), places: Map.new() })
+    let ids: std.sync.Shared<std.sync.Mutex<otel.IdGenerator>> = new_ids()?
+
+    fn begin(method: str, path: str, root: str, parent: Option<std.log.SpanContext>) {
+        let (fresh, span_id) = std.sync.Shared.with_mutex(ids, { mut g => (g.next_trace_id(), g.next_span_id()) })
+        let id = if parent is .Some(p) { p.trace_id.to_hex() } else { fresh.to_hex() }
+        let now = wall_ms()
+        let span = Span {
+            id: span_id.to_hex(),
+            trace_id: id.clone(),
+            parent_id: if parent is .Some(p) { .Some(p.span_id.to_hex()) } else { .None },
+            name: root.clone(),
+            start_time: now,
+        }
+        let trace = Trace { id: move id, timestamp: now, method: method.clone(), path: path.clone(), spans: [move span] }
+        let began = mono_ns()
+        std.sync.Shared.with_mutex(state, { mut r =>
+            let key = r.next
+            r.next += 1
+            r.traces.insert(key, trace.clone())
+            r.push_place(Place { trace: key, open: [0], began_ns: [began] })
+        })
+    }
+
+    fn open_span(name: str) {
+        let span_id = std.sync.Shared.with_mutex(ids, { mut g => g.next_span_id() })
+        let now = wall_ms()
+        let began = mono_ns()
+        with_place(state, { mut t, mut p =>
+            let parent: Option<str> = if p.open.is_empty() { .None } else { .Some(t.spans[p.open[p.open.len() - 1]].id.clone()) }
+            let id = t.id.clone()
+            p.open.push(t.spans.len())
+            p.began_ns.push(began)
+            t.spans.push(Span { id: span_id.to_hex(), trace_id: move id, parent_id: move parent, name: name.clone(), start_time: now })
+        })
+    }
+
+    fn close_span(error: Option<str>) {
+        let now_ns = mono_ns()
+        let now = wall_ms()
+        with_place(state, { mut t, mut p => if p.open.len() > 1 { close_top(mut t, mut p, now_ns, now, error) } })
+    }
+
+    fn set_attribute(key: str, value: std.json.Value) {
+        with_place(state, { mut t, mut p =>
+            if !p.open.is_empty() {
+                let at = p.open[p.open.len() - 1]
+                t.spans[at].attributes = .Some(with_member(t.spans[at].attributes, key, value))
+            }
+        })
+    }
+
+    fn annotate(key: str, value: std.json.Value) {
+        with_place(state, { mut t, mut _p => t.metadata = .Some(with_member(t.metadata, key, value)) })
+    }
+
+    fn context(key: str) -> Option<std.json.Value> {
+        if running(state) is .Some(t) { member_of(t.metadata, key) } else { .None }
+    }
+
+    fn log(level: str, message: str) -> LogEntry {
+        let id = std.sync.Shared.with_mutex(ids, { mut g => g.next_span_id().to_hex() })
+        let entry = LogEntry { id: move id, timestamp: wall_ms(), level: level.clone(), message: message.clone() }
+        with_place(state, { mut t, mut p =>
+            entry.trace_id = .Some(t.id.clone())
+            if !p.open.is_empty() { entry.span_id = .Some(t.spans[p.open[p.open.len() - 1]].id.clone()) }
+            t.logs.push(entry.clone())
+        })
+        entry
+    }
+
+    fn trace_id() -> str { if running(state) is .Some(t) { t.id.clone() } else { "" } }
+
+    fn source() -> str { if running(state) is .Some(t) { source_of(t) } else { "" } }
+
+    fn point() -> Option<TracePoint> {
+        let found: Option<TracePoint> = .None
+        with_place(state, { mut _t, mut p =>
+            if !p.open.is_empty() { found = .Some(TracePoint { trace: p.trace, span: p.open[p.open.len() - 1] }) }
+        })
+        found
+    }
+
+    fn enter(point: TracePoint) {
+        let began = mono_ns()
+        std.sync.Shared.with_mutex(state, { mut r => r.push_place(Place { trace: point.trace, open: [point.span], began_ns: [began] }) })
+    }
+
+    fn leave() { std.sync.Shared.with_mutex(state, { mut r => let _ = r.pop_place() }) }
+
+    fn finish(status: Option<u16>) -> Option<Trace> {
+        let now_ns = mono_ns()
+        let now = wall_ms()
+        std.sync.Shared.with_mutex(state, { mut r =>
+            let .Some(place) = r.pop_place() else { return .None }
+            let .Some(found) = r.traces.remove(place.trace) else { return .None }
+            let p = place.clone()
+            let t = found.clone()
+            while !p.open.is_empty() { close_top(mut t, mut p, now_ns, now, .None) }
+            t.status_code = status
+            t.duration = t.spans[0].duration
+            .Some(move t)
+        })
+    }
+}
+
+/// The current place in the trace, for [[in_trace]] in a `fork`.
+pub fn here() -> Option<TracePoint> needs { Current } { Current.point() }
+
+/// Runs `body` as part of the trace `point` was taken in. Spans, logs and context recorded after
+/// that trace has finished are dropped.
+pub fn in_trace<T>(point: Option<TracePoint>, body: || -> T fails E) -> T needs { Current } fails E {
+    let .Some(p) = point else { return body()? }
+    Current.enter(p)
+    defer Current.leave()
+    body()?
+}
+
+/// Runs `body` as a child span of the current one; a failure marks the span and propagates.
+pub fn span<T>(name: str, body: || -> T fails E) -> T needs { Current } fails E {
+    Current.open_span(name)
+    errdefer Current.close_span(.Some("failed"))
+    let value = body()?
+    Current.close_span(.None)
+    value
+}
+
+/// Attaches `value` to the current trace's metadata, the wide event.
+pub fn add_context<T: std.Json>(key: str, value: T) needs { Current } {
+    let json = std.json.decode<std.json.Value>(std.json.encode(value)) ?? std.json.Value.Null
+    Current.annotate(key, json)
+}
+
+/// Records a log line, linked to the current trace when there is one.
+pub fn log(level: str, message: str) needs { Settings, Current, Store, Feed } {
+    record_log(Current.log(level, message))
+}

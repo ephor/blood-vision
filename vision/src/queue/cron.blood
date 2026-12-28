@@ -1,0 +1,128 @@
+namespace vision.queue
+
+pub enum CronTiming {
+    EveryMs(u64),
+    /// A five-field cron expression, in UTC.
+    Expression(str),
+}
+
+pub struct CronJob {
+    pub name: str,
+    pub timing: CronTiming,
+    /// Runs per tick before the job counts as failed; `0` means one.
+    pub attempts: u32 = 3,
+    pub description: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CronStatus {
+    @std.Json(rename_all: "camelCase") pub name: str,
+    pub schedule: str,
+    pub description: str,
+    pub attempts: u32,
+    pub next_run: Option<u64> = .None,
+    pub last_run: Option<u64> = .None,
+    pub total_runs: u64 = 0,
+    pub failed_runs: u64 = 0,
+}
+
+@derive(Eq, Show)
+pub struct InvalidCron { pub name: str }
+
+pub shareable service Cron {
+    /// Adds the job, replacing one of the same name; its first run is one period after `now_ms`.
+    fn register(job: CronJob, now_ms: u64) fails { InvalidCron }
+    /// Claims every job due at `now_ms` and moves it to its next run.
+    fn take_due(now_ms: u64) -> Vec<CronStatus>
+    fn finished(name: str, at_ms: u64, ok: bool)
+    fn list() -> Vec<CronStatus>
+}
+
+/// The application's scheduled work, told apart by job name. Layers chain like those of `EventHandler`.
+pub service CronHandler {
+    fn on_cron(name: str) fails { JobError }
+}
+
+pub layer CronHandler.None: CronHandler {
+    fn on_cron(_name: str) fails { JobError } {}
+}
+
+/// Runs `CronHandler.on_cron(name)` every `period_ms`, starting one period from now.
+pub fn every(name: str, period_ms: u64) needs { Cron, std.sys.Clock } fails { InvalidCron } {
+    Cron.register(CronJob { name: name.clone(), timing: .EveryMs(period_ms) }, now_ms())?
+}
+
+/// Runs `CronHandler.on_cron(name)` on a five-field cron expression, in UTC.
+pub fn cron(name: str, expression: str) needs { Cron, std.sys.Clock } fails { InvalidCron } {
+    Cron.register(CronJob { name: name.clone(), timing: .Expression(expression.clone()) }, now_ms())?
+}
+
+struct CronEntry {
+    timing: CronTiming,
+    status: CronStatus,
+}
+
+fn next_run(timing: CronTiming, after_ms: u64) -> Option<u64> {
+    match timing {
+        .EveryMs(period) => if period == 0 { .None } else { .Some(std.u64.saturating_add(after_ms, period)) },
+        .Expression(text) => {
+            let parsed = try schedule.CronSchedule.parse(text)
+            let .Ok(cron) = parsed else { return .None }
+            let .Some(ns) = cron.next_after_utc(after_ms.to_i64() * 1_000_000) else { return .None }
+            .Some((ns / 1_000_000).to_u64())
+        },
+    }
+}
+
+pub layer Cron.Memory: Cron {
+    let jobs: std.sync.Shared<std.sync.Mutex<Vec<CronEntry>>> = std.sync.Shared.new_mutex<Vec<CronEntry>>([])
+
+    fn register(job: CronJob, now_ms: u64) fails { InvalidCron } {
+        let first = next_run(job.timing, now_ms)
+        if first is .None { fail InvalidCron { name: job.name.clone() } }
+        let entry = CronEntry {
+            timing: job.timing.clone(),
+            status: CronStatus {
+                name: job.name.clone(),
+                schedule: match job.timing {
+                    .EveryMs(period) => "every ${period}ms",
+                    .Expression(text) => text.clone(),
+                },
+                description: job.description.clone(),
+                attempts: std.num.max<u32>(job.attempts, 1),
+                next_run: first,
+            },
+        }
+        std.sync.Shared.with_mutex(jobs, { mut list =>
+            list = [e.clone() for e in list if e.status.name != entry.status.name]
+            list.push(entry.clone())
+        })
+    }
+
+    fn take_due(now_ms: u64) -> Vec<CronStatus> {
+        std.sync.Shared.with_mutex(jobs, { mut list =>
+            let due: Vec<CronStatus> = []
+            for i in 0..list.len() {
+                if (list[i].status.next_run ?? std.u64.MAX) <= now_ms {
+                    due.push(list[i].status.clone())
+                    list[i].status.next_run = next_run(list[i].timing, now_ms)
+                }
+            }
+            due
+        })
+    }
+
+    fn finished(name: str, at_ms: u64, ok: bool) {
+        std.sync.Shared.with_mutex(jobs, { mut list =>
+            for i in 0..list.len() {
+                if list[i].status.name == name {
+                    list[i].status.last_run = .Some(at_ms)
+                    list[i].status.total_runs += 1
+                    if !ok { list[i].status.failed_runs += 1 }
+                }
+            }
+        })
+    }
+
+    fn list() -> Vec<CronStatus> { std.sync.Shared.with_mutex(jobs, { list => [e.status.clone() for e in list] }) }
+}

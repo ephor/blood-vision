@@ -1,0 +1,515 @@
+namespace panel
+
+const NAV: f32 = 232.0
+const NAV_SLIM: f32 = 57.0
+
+/// Too narrow for a list beside its detail and for the names in the navigation.
+fn slim(mut v: ui.View<Msg>) -> bool { v.width() < 900.0 }
+
+fn nav_width(mut v: ui.View<Msg>) -> f32 { if slim(mut v) { NAV_SLIM } else { NAV } }
+
+fn back(p: Look, mut v: ui.View<Msg>, label: str) {
+    v.row("back", ui.Box {}) { mut v => action(p, mut v, "go", label, false, Msg.Back) }
+}
+
+fn api_page(p: Look, m: Model, mut v: ui.View<Msg>) {
+    let wide = v.width() >= 1280.0
+    let one = slim(mut v)
+    if one && !m.opened { let room = v.width(); catalog(p, m, mut v, .Fill, room); return }
+    v.row("api", ui.Box { h: .Fill }) { mut v =>
+        if !one { catalog(p, m, mut v, pt(CATALOG_W), CATALOG_W) }
+        v.scroll("work", ui.Box { h: .Fill }) { mut v =>
+            v.col("body", ui.Box { gap: 16.0, pad: ui.Insets.all(20.0) }) { mut v =>
+                if one { back(p, mut v, "All endpoints") }
+                problem(p, m, mut v)
+                if m.draft is .Some(d) {
+                    request_card(p, m, d, mut v)
+                    response_card(p, d, mut v)
+                    if !wide { recent_card(p, m, d, mut v) }
+                } else {
+                    empty(p, mut v, "No routes registered. Use a custom request, or call vision.core.register_api.")
+                }
+            }
+        }
+        if wide {
+            if m.draft is .Some(d) {
+                v.scroll("side", ui.Box { w: pt(340.0), h: .Fill }) { mut v =>
+                    v.col("body", ui.Box { pad: ui.Insets { left: 0.0, top: 20.0, right: 20.0, bottom: 20.0 } }) { mut v =>
+                        recent_card(p, m, d, mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_open(m: Model, route: Route) -> bool {
+    if m.draft is .Some(d) {
+        return !d.custom && d.route.method == route.method && d.route.path == route.path && d.route.service == route.service
+    }
+    false
+}
+
+const CATALOG_W: f32 = 300.0
+
+/// The endpoints by service, `room` wide. A path that is too long goes on in the next line.
+fn catalog(p: Look, m: Model, mut v: ui.View<Msg>, w: ui.Sizing, room: f32) {
+    let chars: u64 = 0
+    for r in m.routes { chars = std.num.max<u64>(chars, r.method.len()) }
+    let limit = fits(room - 58.0 - chars.to_f32() * MONO_W)
+    let st = v.style(ui.Style { bg: .Some(p.side) })
+    v.scroll("catalog", ui.Box { w, h: .Fill, style: st }) { mut v =>
+        v.col("body", ui.Box { gap: 6.0, pad: ui.Insets.all(14.0) }) { mut v =>
+            input(p, mut v, "find", "Find an endpoint", m.find_route, .Fill, { move value => Msg.FindRoute { value } })
+            let shown = ""
+            for i in 0..m.routes.len() {
+                let r = m.routes[i]
+                let base = base_of(m.routes, r.service)
+                if !r.path.contains(m.find_route) && !r.handler.contains(m.find_route) { continue }
+                if r.service != shown || i == 0 {
+                    shown = r.service.clone()
+                    v.col_at("service", i, ui.Box { gap: 2.0, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+                        words(mut v, "name", r.service, 13.0, ui.FACE_SEMIBOLD, p.ink)
+                        if !base.is_empty() { mono_lines(p, mut v, fold(base, fits(room - 48.0)), p.dim) }
+                    }
+                }
+                let lines = fold(tail_of(r.path, base), limit)
+                list_row(p, mut v, i, is_open(m, r), 16.0 + lines.len().to_f32() * LINE_H, Msg.PickRoute { index: i }) { mut v =>
+                    method_word(p, mut v, r.method, chars)
+                    v.col("path", ui.Box {}) { mut v => mono_lines(p, mut v, lines, p.ink) }
+                }
+            }
+            v.spacer("gap", .Fill, pt(6.0))
+            action(p, mut v, "custom", "Custom request", false, Msg.CustomRoute)
+        }
+    }
+}
+
+fn method_index(method: str) -> u64 {
+    for i in 0..METHODS.len() { if METHODS[i] == method { return i } }
+    METHODS.len()
+}
+
+fn request_card(p: Look, m: Model, d: Draft, mut v: ui.View<Msg>) {
+    card(p, mut v, "request") { mut v =>
+        if d.custom {
+            let chosen = method_index(d.route.method)
+            tabs(p, mut v, "methods", METHODS, chosen, { index => Msg.Method { index } })
+            input(p, mut v, "path", "Path on ${m.status.api_url}", d.route.path, .Fill, { move value => Msg.CallPath { value } })
+        } else {
+            v.row("title", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                method_word(p, mut v, d.route.method, d.route.method.len())
+                words(mut v, "path", d.route.path, 16.0, ui.FACE_MONO, p.ink)
+            }
+            words(mut v, "about", about(d.route), 12.0, 0, p.dim)
+        }
+        for i in 0..d.route.params.len() {
+            let param = d.route.params[i]
+            if is_body(param) { continue }
+            let need = if param.required { ", required" } else { "" }
+            let kind = if param.type_name.is_empty() { "" } else { " ${param.type_name}" }
+            input(p, mut v, "param-$i", "${param.name} (${param.location}$kind$need)", d.values[i], .Fill, { move value => Msg.Param { index: i, value } })
+        }
+        if takes_body(d) {
+            body_input(p, d, mut v)
+        }
+        v.row("run", ui.Box { gap: 10.0, align: .End }) { mut v =>
+            input(p, mut v, "token", "Bearer token", m.token, .Fill, { move value => Msg.Token { value } })
+            action(p, mut v, "send", if m.sending { "Sending" } else { "Send" }, true, Msg.Send)
+        }
+        if !m.call_error.is_empty() { badge(p, mut v, "missing", m.call_error, .Warn) }
+    }
+}
+
+fn about(r: Route) -> str {
+    let name = if r.summary.is_empty() { "${r.service}.${r.handler}" } else { r.summary.clone() }
+    if r.response_type.is_empty() { name } else { "$name returns ${r.response_type}" }
+}
+
+fn body_label(r: Route) -> str {
+    for p in r.params {
+        if p.location == "form" { return "Form body ${p.type_name}" }
+        if p.location == "raw" { return "Raw body" }
+        if p.location == "body" { return "JSON body ${p.type_name}" }
+    }
+    "JSON body"
+}
+
+/// JSON is edited in the page's own text area; other bodies fit the one-line field.
+fn body_input(p: Look, d: Draft, mut v: ui.View<Msg>) {
+    let label = body_label(d.route)
+    if !label.starts_with("JSON") {
+        input(p, mut v, "body", label, d.body, .Fill, { move value => Msg.CallBody { value } })
+        return
+    }
+    v.row("body-head", ui.Box { align: .Center }) { mut v =>
+        caption(p, mut v, "label", label)
+        v.spacer("push", .Fill, pt(1.0))
+        action(p, mut v, "edit", "Edit", false, Msg.EditBody)
+    }
+    if d.body.trim().is_empty() { words(mut v, "none", "Empty. Edit it to send JSON.", 13.0, 0, p.dim); return }
+    code_block(p, mut v, "preview", pretty_text(d.body))
+    if (try std.json.Value.parse(d.body)).is_err() { badge(p, mut v, "invalid", "Not valid JSON yet", .Warn) }
+}
+
+fn response_card(p: Look, d: Draft, mut v: ui.View<Msg>) {
+    card(p, mut v, "response") { mut v =>
+        v.row("title", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            heading(p, mut v, "h", "Response")
+            if d.status > 0 {
+                code_chip(p, mut v, d.status.to_u64())
+                words(mut v, "ms", millis(d.ms.to_f64()), 12.0, ui.FACE_TABULAR_MONO, p.dim)
+            }
+        }
+        if d.answer.is_empty() { words(mut v, "none", "Send the request to see the answer.", 13.0, 0, p.dim) }
+        else { code_block(p, mut v, "answer", d.answer) }
+    }
+}
+
+fn recent_card(p: Look, m: Model, d: Draft, mut v: ui.View<Msg>) {
+    card(p, mut v, "recent") { mut v =>
+        heading(p, mut v, "h", "Recent traces")
+        if d.recent.is_empty() { words(mut v, "none", "None for this endpoint yet.", 13.0, 0, p.dim) }
+        v.col("rows", ui.Box { gap: 2.0 }) { mut v =>
+            for i in 0..std.num.min<u64>(d.recent.len(), 10) {
+                let t = d.recent[i]
+                list_row(p, mut v, i, false, 30.0, Msg.OpenTrace { id: t.trace_id.clone() }) { mut v =>
+                    code_chip(p, mut v, (t.status_code ?? 0).to_u64())
+                    cell(mut v, "path", t.path, .Fill, ui.FACE_MONO, p.ink)
+                    cell(mut v, "ms", millis(t.duration ?? 0.0), pt(66.0), ui.FACE_TABULAR_MONO, p.dim)
+                    cell(mut v, "at", clock(t.timestamp, m.tz_minutes), pt(66.0), ui.FACE_TABULAR_MONO, p.dim)
+                }
+            }
+        }
+    }
+}
+
+const TRACE_LIST: f32 = 352.0
+
+fn trace_list(p: Look, m: Model, mut v: ui.View<Msg>, w: ui.Sizing) {
+    let st = v.style(ui.Style { bg: .Some(p.side) })
+    v.col("left", ui.Box { w, h: .Fill, style: st }) { mut v =>
+        v.row("bar", ui.Box { gap: 8.0, align: .End, pad: ui.Insets.all(14.0) }) { mut v =>
+            input(p, mut v, "path", "Path contains", m.path_filter, .Fill, { move value => Msg.PathFilter { value } })
+            input(p, mut v, "status", "Status", m.status_filter, pt(64.0), { move value => Msg.StatusFilter { value } })
+            action(p, mut v, "clear", "Clear", false, Msg.ClearTraces)
+        }
+        v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+            v.col("rows", ui.Box { gap: 4.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                if m.traces.is_empty() { empty(p, mut v, "No traces yet. Send a request.") }
+                for i in 0..m.traces.len() { trace_row(p, m, m.traces[i], i, mut v) }
+            }
+        }
+    }
+}
+
+fn traces_page(p: Look, m: Model, mut v: ui.View<Msg>) {
+    let one = slim(mut v)
+    if one && !m.opened { trace_list(p, m, mut v, .Fill); return }
+    v.row("traces", ui.Box { h: .Fill }) { mut v =>
+        if !one { trace_list(p, m, mut v, pt(TRACE_LIST)) }
+        v.scroll("detail", ui.Box { h: .Fill }) { mut v =>
+            v.col("body", ui.Box { gap: 16.0, pad: ui.Insets.all(20.0) }) { mut v =>
+                if one { back(p, mut v, "All traces") }
+                problem(p, m, mut v)
+                if m.trace is .Some(t) { trace_detail(p, m, t, mut v) } else { empty(p, mut v, "Pick a trace to see its spans, wide event and logs.") }
+            }
+        }
+    }
+}
+
+fn trace_row(p: Look, m: Model, t: Row, ix: u64, mut v: ui.View<Msg>) {
+    let chosen = if m.trace is .Some(open) { open.id == t.trace_id } else { false }
+    list_row(p, mut v, ix, chosen, 54.0, Msg.OpenTrace { id: t.trace_id.clone() }) { mut v =>
+        v.col("text", ui.Box { gap: 4.0 }) { mut v =>
+            v.row("top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                method_word(p, mut v, t.method, 4)
+                cell(mut v, "path", t.path, .Fill, ui.FACE_MONO, p.ink)
+            }
+            v.row("bottom", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                small(p, mut v, "at", clock(t.timestamp, m.tz_minutes), 62.0)
+                small(p, mut v, "ms", millis(t.duration ?? 0.0), 62.0)
+                small(p, mut v, "spans", counted(t.span_count, "span"), 54.0)
+                small(p, mut v, "logs", counted(t.log_count, "log"), 46.0)
+            }
+        }
+        code_chip(p, mut v, (t.status_code ?? 0).to_u64())
+        v.spacer("end", pt(2.0), .Fill)
+    }
+}
+
+fn counted(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
+
+fn small(p: Look, mut v: ui.View<Msg>, key: str, text: str, w: f32) {
+    let st = v.style(ui.Style { font: font(text, 11.0, ui.FACE_REGULAR), color: .Some(p.dim) })
+    v.text_box(key, text, pt(w), pt(15.0), st)
+}
+
+fn depth(t: Trace, index: u64) -> u64 {
+    let parent = t.spans[index].parent_id ?? return 0
+    for i in 0..index { if t.spans[i].id == parent { return depth(t, i) + 1 } }
+    0
+}
+
+/// Room for the longest span name with its indent, at most `cap`.
+fn name_width(t: Trace, cap: f32) -> f32 {
+    let w: f32 = 84.0
+    for i in 0..t.spans.len() {
+        w = std.num.max<f32>(w, t.spans[i].name.len().to_f32() * 8.0 + depth(t, i).to_f32() * 12.0 + 4.0)
+    }
+    std.num.min<f32>(w, cap)
+}
+
+fn trace_detail(p: Look, m: Model, t: Trace, mut v: ui.View<Msg>) {
+    let total = std.num.max<f64>(t.duration ?? 0.0, 0.01)
+    v.row("title", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        method_word(p, mut v, t.method, t.method.len())
+        words(mut v, "path", t.path, 16.0, ui.FACE_MONO, p.ink)
+        code_chip(p, mut v, (t.status_code ?? 0).to_u64())
+        words(mut v, "ms", millis(t.duration ?? 0.0), 13.0, ui.FACE_TABULAR_MONO, p.dim)
+    }
+    let cause = caused_by(t)
+    if !cause.is_empty() {
+        v.row("cause", ui.Box {}) { mut v => action(p, mut v, "open", "Queued by another trace", false, Msg.OpenTrace { id: cause.clone() }) }
+    }
+    let name_w = name_width(t, if v.width() < 480.0 { 110.0 } else { 260.0 })
+    let list = if slim(mut v) { 0.0 } else { TRACE_LIST }
+    let track = std.num.max<f32>(v.width() - nav_width(mut v) - list - 202.0 - name_w, 40.0)
+    card(p, mut v, "spans") { mut v =>
+        heading(p, mut v, "h", "Spans")
+        v.col("rows", ui.Box { gap: 2.0 }) { mut v =>
+            for i in 0..t.spans.len() {
+                let s = t.spans[i]
+                let began = if s.start_time > t.timestamp { (s.start_time - t.timestamp).to_f64() } else { 0.0 }
+                let left = std.num.min<f64>(began / total, 0.99)
+                let share = std.num.min<f64>((s.duration ?? 0.0) / total, 1.0 - left)
+                list_row(p, mut v, i, i == m.span, 30.0, Msg.PickSpan { index: i }) { mut v =>
+                    v.spacer("depth", pt(depth(t, i).to_f32() * 12.0), .Fill)
+                    cell(mut v, "name", s.name, pt(name_w - depth(t, i).to_f32() * 12.0), ui.FACE_MONO, p.ink)
+                    waterfall(p, mut v, track, left.to_f32(), share.to_f32(), if i == 0 { p.accent } else { p.blue })
+                    cell(mut v, "ms", millis(s.duration ?? 0.0), pt(66.0), ui.FACE_TABULAR_MONO, p.dim)
+                }
+            }
+        }
+        if m.span < t.spans.len() {
+            caption(p, mut v, "of", "Attributes of ${t.spans[m.span].name}")
+            if m.attributes.is_empty() { words(mut v, "none", "This span has no attributes.", 13.0, 0, p.dim) }
+            else { code_block(p, mut v, "attributes", m.attributes) }
+        }
+    }
+    card(p, mut v, "event") { mut v =>
+        heading(p, mut v, "h", "Wide event")
+        code_block(p, mut v, "json", m.detail)
+    }
+    heading(p, mut v, "logs-title", "Logs")
+    span_logs(p, mut v, log_groups(t), m.tz_minutes)
+}
+
+fn waterfall(p: Look, mut v: ui.View<Msg>, track: f32, left: f32, share: f32, color: ui.Color) {
+    let rail = v.style(ui.Style { bg: .Some(p.ink.with_alpha(0.05)), radius: 4.0, clip_children: true })
+    let bar = v.style(ui.Style { bg: .Some(color), radius: 4.0 })
+    v.row("track", ui.Box { w: pt(track), h: pt(14.0), style: rail }) { mut v =>
+        v.spacer("lead", pt(left * track), .Fill)
+        v.rect("bar", ui.Box { w: pt(std.num.max<f32>(share * track, 3.0)), h: .Fill, style: bar })
+    }
+}
+
+fn log_cells(p: Look, mut v: ui.View<Msg>, e: Log, tz: i32) {
+    cell(mut v, "at", clock(e.timestamp, tz), pt(72.0), ui.FACE_TABULAR_MONO, p.dim)
+    let tone = level_tone(e.level)
+    chip(mut v, "level", e.level, tone_ink(p, tone), tone_ink(p, tone).with_alpha(0.13), pt(56.0))
+    cell(mut v, "message", e.message, .Fill, ui.FACE_MONO, p.ink)
+}
+
+fn log_table(p: Look, mut v: ui.View<Msg>, logs: Vec<Log>, tz: i32) {
+    table(p, mut v, "all", ["Time", "Level", "Message", "Trace"], [72.0, 56.0, 0.0, 72.0]) { mut v =>
+        if logs.is_empty() { empty(p, mut v, "No logs.") }
+        for i in 0..logs.len() {
+            let id = logs[i].trace_id ?? ""
+            let link: Option<Msg> = if id.is_empty() { .None } else { .Some(Msg.OpenTrace { id: id.clone() }) }
+            table_row(p, mut v, i, link) { mut v =>
+                log_cells(p, mut v, logs[i], tz)
+                cell(mut v, "trace", if id.is_empty() { "-" } else { id[0..std.num.min<u64>(id.len(), 8)] }, pt(72.0), ui.FACE_MONO, p.dim)
+            }
+        }
+    }
+}
+
+/// The logs of one trace, each group under the name of its span.
+fn span_logs(p: Look, mut v: ui.View<Msg>, groups: Vec<LogGroup>, tz: i32) {
+    panel(p, mut v, "trace-logs", 0.0, 0.0) { mut v =>
+        if groups.is_empty() { empty(p, mut v, "No logs.") }
+        for g in 0..groups.len() {
+            let st = v.style(ui.Style { bg: .Some(p.band) })
+            v.col_at("group", g, ui.Box {}) { mut v =>
+                if g > 0 { rule(p, mut v, "rule") }
+                v.row("name", ui.Box { h: pt(32.0), align: .Center, pad: ui.Insets.xy(14.0, 0.0), style: st }) { mut v =>
+                    cell(mut v, "t", groups[g].name, .Fill, ui.FACE_MONO, p.dim)
+                }
+                for i in 0..groups[g].logs.len() {
+                    table_row(p, mut v, i, .None) { mut v => log_cells(p, mut v, groups[g].logs[i], tz) }
+                }
+            }
+        }
+    }
+}
+
+fn logs_page(p: Look, m: Model, mut v: ui.View<Msg>) {
+    let one = slim(mut v)
+    if one { input(p, mut v, "search", "Message contains", m.search, .Fill, { move value => Msg.Search { value } }) }
+    v.row("bar", ui.Box { gap: 10.0, align: .End }) { mut v =>
+        if !one { input(p, mut v, "search", "Message contains", m.search, pt(260.0), { move value => Msg.Search { value } }) }
+        tabs(p, mut v, "level", LEVELS, m.level, { index => Msg.Level { index } })
+        v.spacer("push", .Fill, pt(1.0))
+        action(p, mut v, "clear", "Clear", false, Msg.ClearLogs)
+    }
+    log_table(p, mut v, m.logs, m.tz_minutes)
+}
+
+fn count_ink(p: Look, n: u64, color: ui.Color) -> ui.Color { if n > 0 { color } else { p.dim } }
+
+fn pubsub_page(p: Look, m: Model, mut v: ui.View<Msg>) {
+    let one = slim(mut v)
+    let names: Vec<str> = if one { ["Topic", "Pending", "Failed"] } else { ["Topic", "Emitted by", "Pending", "Done", "Failed", "Last error"] }
+    let widths: Vec<f32> = if one { [0.0, 60.0, 50.0] } else { [180.0, 190.0, 60.0, 50.0, 50.0, 0.0] }
+    table(p, mut v, "topics", names, widths) { mut v =>
+        if m.queues.events.is_empty() { empty(p, mut v, "No events emitted yet. Emit one with vision.queue.emit.") }
+        for i in 0..m.queues.events.len() {
+            let t = m.queues.events[i]
+            table_row(p, mut v, i, .None) { mut v =>
+                cell(mut v, "topic", t.topic, if one { .Fill } else { pt(180.0) }, ui.FACE_MONO, p.ink)
+                if !one { cell(mut v, "from", if t.sources.is_empty() { "-" } else { joined(t.sources) }, pt(190.0), ui.FACE_MONO, p.dim) }
+                cell(mut v, "pending", "${t.pending}", pt(60.0), ui.FACE_TABULAR_MONO, count_ink(p, t.pending, p.amber))
+                if !one { cell(mut v, "completed", "${t.completed}", pt(50.0), ui.FACE_TABULAR_MONO, count_ink(p, t.completed, p.green)) }
+                cell(mut v, "failed", "${t.failed}", pt(50.0), ui.FACE_TABULAR_MONO, count_ink(p, t.failed, p.red))
+                if !one { cell(mut v, "error", t.last_error ?? "-", .Fill, ui.FACE_MONO, p.dim) }
+            }
+        }
+    }
+}
+
+fn cron_page(p: Look, m: Model, mut v: ui.View<Msg>) {
+    let one = slim(mut v)
+    let names: Vec<str> = if one { ["Job", "Next run", "Failed"] } else { ["Job", "Schedule", "Next run", "Last run", "Runs", "Failed"] }
+    let widths: Vec<f32> = if one { [0.0, 70.0, 50.0] } else { [0.0, 140.0, 70.0, 70.0, 50.0, 50.0] }
+    table(p, mut v, "jobs", names, widths) { mut v =>
+        if m.queues.cron.is_empty() { empty(p, mut v, "No cron jobs. Register one with vision.queue.every or vision.queue.cron.") }
+        for i in 0..m.queues.cron.len() {
+            let c = m.queues.cron[i]
+            table_row(p, mut v, i, .None) { mut v =>
+                cell(mut v, "job", c.name, .Fill, ui.FACE_MONO, p.ink)
+                if !one { cell(mut v, "schedule", c.schedule, pt(140.0), ui.FACE_MONO, p.dim) }
+                cell(mut v, "next", clock(c.next_run ?? 0, m.tz_minutes), pt(70.0), ui.FACE_TABULAR_MONO, p.ink)
+                if !one { cell(mut v, "last", clock(c.last_run ?? 0, m.tz_minutes), pt(70.0), ui.FACE_TABULAR_MONO, p.ink) }
+                if !one { cell(mut v, "runs", "${c.total_runs}", pt(50.0), ui.FACE_TABULAR_MONO, count_ink(p, c.total_runs, p.green)) }
+                cell(mut v, "failed", "${c.failed_runs}", pt(50.0), ui.FACE_TABULAR_MONO, count_ink(p, c.failed_runs, p.red))
+            }
+        }
+    }
+}
+
+fn problem(p: Look, m: Model, mut v: ui.View<Msg>) {
+    if !m.error.is_empty() { badge(p, mut v, "error", m.error, .Danger) }
+}
+
+fn page_icon(page: Page) -> Icon {
+    match page {
+        Page.Overview => Icon.Home
+        Page.Api => Icon.Api
+        Page.Traces => Icon.Traces
+        Page.Logs => Icon.Logs
+        Page.PubSub => Icon.PubSub
+        Page.Cron => Icon.Cron
+    }
+}
+
+fn nav_row(p: Look, m: Model, mut v: ui.View<Msg>, i: u64, count: u64) {
+    let color = if i == m.page { p.ink } else { p.dim }
+    list_row(p, mut v, i, i == m.page, 34.0, Msg.Goto { page: i }) { mut v =>
+        icon(mut v, "i", page_icon(PAGES[i]), color)
+        if slim(mut v) { v.describe_image(PAGE_NAMES[i]); return }
+        cell(mut v, "name", PAGE_NAMES[i], .Fill, ui.FACE_MEDIUM, p.ink)
+        if count > 0 { words(mut v, "n", "$count", 12.0, ui.FACE_TABULAR_MONO, p.dim) }
+    }
+}
+
+fn nav(p: Look, m: Model, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(p.side) })
+    if slim(mut v) {
+        v.col("nav", ui.Box { w: pt(NAV_SLIM), h: .Fill, gap: 2.0, pad: ui.Insets.xy(10.0, 12.0), style: st }) { mut v =>
+            for i in 0..PAGES.len() { nav_row(p, m, mut v, i, 0) }
+        }
+        return
+    }
+    v.col("nav", ui.Box { w: pt(NAV), h: .Fill, gap: 2.0, pad: ui.Insets.all(12.0), style: st }) { mut v =>
+        v.row("brand", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 4.0 } }) { mut v =>
+            let mark = v.style(ui.Style { bg: .Some(p.accent), radius: 5.0 })
+            v.rect("mark", ui.Box { w: pt(18.0), h: pt(18.0), style: mark })
+            let name = v.style(ui.Style { font: font(m.status.name, 14.0, ui.FACE_SEMIBOLD), color: .Some(p.ink) })
+            v.text_box("name", m.status.name, .Fill, pt(20.0), name)
+        }
+        v.row("live", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets { left: 13.0, top: 4.0, right: 8.0, bottom: 14.0 } }) { mut v =>
+            let dot = v.style(ui.Style { bg: .Some(if m.live { p.green } else { p.amber }), radius: 4.0 })
+            v.rect("dot", ui.Box { w: pt(8.0), h: pt(8.0), style: dot })
+            cell(mut v, "state", if m.live { "live" } else { "connecting" }, .Fill, ui.FACE_REGULAR, p.dim)
+        }
+        for i in 0..page_index(Page.PubSub) { nav_row(p, m, mut v, i, 0) }
+        v.row("infra", ui.Box { pad: ui.Insets { left: 10.0, top: 18.0, right: 0.0, bottom: 6.0 } }) { mut v => caption(p, mut v, "t", "Infrastructure") }
+        nav_row(p, m, mut v, page_index(Page.PubSub), m.queues.events.len())
+        nav_row(p, m, mut v, page_index(Page.Cron), m.queues.cron.len())
+        v.spacer("push", .Fill, .Fill)
+        theme_tabs(p, m, mut v)
+    }
+}
+
+fn theme_tabs(p: Look, m: Model, mut v: ui.View<Msg>) {
+    tabs(p, mut v, "theme", THEMES, if m.dark { 0 } else { 1 }, { index => Msg.Theme { index } })
+}
+
+fn page_head(p: Look, m: Model, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(p.side) })
+    let overview = PAGES[m.page] == Page.Overview
+    v.col("head", ui.Box { gap: 6.0, pad: ui.Insets.xy(24.0, 18.0), style: st }) { mut v =>
+        v.row("top", ui.Box { align: .Center }) { mut v =>
+            words(mut v, "title", if overview { m.status.name } else { PAGE_NAMES[m.page] }, 19.0, ui.FACE_SEMIBOLD, p.ink)
+            if slim(mut v) {
+                v.spacer("push", .Fill, pt(1.0))
+                theme_tabs(p, m, mut v)
+            }
+        }
+        if overview {
+            v.row("sub", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                words(mut v, "k", "api", 13.0, 0, p.dim)
+                words(mut v, "url", m.status.api_url, 13.0, ui.FACE_MONO, p.ink)
+            }
+        }
+    }
+    rule(p, mut v, "head-rule")
+}
+
+pub fn draw(m: Model, mut v: ui.View<Msg>) {
+    let p = look(m.dark)
+    let base = v.style(ui.Style { bg: .Some(p.ground) })
+    v.row("root", ui.Box { h: .Fill, style: base }) { mut v =>
+        nav(p, m, mut v)
+        wall(p, mut v, "nav-wall")
+        v.col("page", ui.Box { h: .Fill }) { mut v =>
+            page_head(p, m, mut v)
+            match PAGES[m.page] {
+                Page.Api => api_page(p, m, mut v)
+                Page.Traces => traces_page(p, m, mut v)
+                _ => v.scroll("page-${m.page}", ui.Box { h: .Fill }) { mut v =>
+                    v.col("body", ui.Box { gap: 16.0, pad: ui.Insets.all(24.0) }) { mut v =>
+                        problem(p, m, mut v)
+                        match PAGES[m.page] {
+                            Page.Logs => logs_page(p, m, mut v)
+                            Page.PubSub => pubsub_page(p, m, mut v)
+                            Page.Cron => cron_page(p, m, mut v)
+                            _ => overview_page(p, m, mut v)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

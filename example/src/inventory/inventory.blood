@@ -1,0 +1,22 @@
+/// Stock per article. The shop calls it directly, and it has endpoints of its own.
+namespace app.inventory
+
+@derive(std.Json, Eq, Show)
+pub struct Stock { pub sku: str, pub left: u32 }
+
+@derive(Eq, Show)
+pub struct OutOfStock { pub sku: str }
+
+impl http.Status for OutOfStock {
+    fn status(_e: Self) -> u16 { 409 }
+}
+
+@derive(http.Api)
+pub service Inventory {
+    @http.get(path: "/stock/{sku}")
+    fn stock(sku: str) -> Stock
+    @http.post(path: "/stock/{sku}/reserve")
+    fn reserve(sku: str, quantity: u32) -> Stock fails { OutOfStock }
+    @http.post(path: "/stock/{sku}/release", status: 204)
+    fn release(sku: str, quantity: u32)
+}

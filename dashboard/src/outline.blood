@@ -1,0 +1,64 @@
+namespace panel
+
+/// The open page as lines of text. The canvas shows screen readers its buttons and fields only.
+pub fn outline(m: Model) -> Vec<str> {
+    let out = [PAGE_NAMES[m.page].clone()]
+    if !m.error.is_empty() { out.push("Error: ${m.error}") }
+    match PAGES[m.page] {
+        Page.Overview => outline_overview(m, mut out)
+        Page.Api => if m.draft is .Some(d) { outline_draft(d, mut out) }
+        Page.Traces => if m.trace is .Some(t) { outline_trace(m, t, mut out) } else { for r in m.traces { out.push(row_line(m, r)) } }
+        Page.Logs => for l in m.logs { out.push(log_line(m, l)) }
+        Page.PubSub => for t in m.queues.events { out.push(topic_line(t)) }
+        Page.Cron => for j in m.queues.cron {
+            out.push("${j.name}, ${j.schedule}, next run ${clock(j.next_run ?? 0, m.tz_minutes)}, ${counted(j.total_runs, "run")}, ${j.failed_runs} failed")
+        }
+    }
+    out
+}
+
+fn row_line(m: Model, r: Row) -> str {
+    let status = if r.status_code is .Some(code) { ", status $code" } else { "" }
+    "${r.method} ${r.path}$status, ${millis(r.duration ?? 0.0)}, at ${clock(r.timestamp, m.tz_minutes)}"
+}
+
+fn log_line(m: Model, l: Log) -> str { "${clock(l.timestamp, m.tz_minutes)} ${l.level}: ${l.message}" }
+
+fn topic_line(t: Topic) -> str {
+    let from = if t.sources.is_empty() { "" } else { ", emitted by ${joined(t.sources)}" }
+    let last = if t.last_error is .Some(text) { ", last error: $text" } else { "" }
+    "${t.topic}$from, ${t.pending} pending, ${t.completed} done, ${t.failed} failed$last"
+}
+
+fn outline_overview(m: Model, mut out: Vec<str>) {
+    for n in service_nodes(m.routes) { 
+        let base = if n.base.is_empty() { "" } else { " at ${n.base}" }
+        out.push("Service ${n.title}$base: ${joined(n.rows)}")
+    }
+    for l in call_lines(m.calls) { out.push(l.clone()) }
+    for t in m.queues.events { out.push("Topic ${topic_line(t)}") }
+    let rows = request_rows(m.latest)
+    if !rows.is_empty() { out.push("95 of 100 requests finish within ${millis(p95(rows))}") }
+    if !m.samples.is_empty() {
+        let now = m.samples[m.samples.len() - 1].clone()
+        out.push("CPU ${percent(now.cpu_percent)} of one core, memory ${megabytes(now.rss_bytes)}")
+    }
+    for i in 0..std.num.min<u64>(m.latest.len(), 8) { out.push(row_line(m, m.latest[i])) }
+}
+
+fn outline_draft(d: Draft, mut out: Vec<str>) {
+    out.push("${d.route.method} ${d.route.path}")
+    if !d.body.trim().is_empty() { out.push("Request body: ${d.body}") }
+    if d.status > 0 { out.push("Response ${d.status} in ${millis(d.ms.to_f64())}") }
+    for line in d.answer { out.push(line.clone()) }
+}
+
+fn outline_trace(m: Model, t: Trace, mut out: Vec<str>) {
+    out.push("Trace ${t.method} ${t.path}, status ${t.status_code ?? 0}, ${millis(t.duration ?? 0.0)}")
+    for s in t.spans { out.push("Span ${s.name}, ${millis(s.duration ?? 0.0)}") }
+    for line in m.detail { out.push(line.clone()) }
+    for g in log_groups(t) {
+        out.push("Logs of ${g.name}")
+        for l in g.logs { out.push(log_line(m, l)) }
+    }
+}

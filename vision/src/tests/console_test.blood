@@ -1,0 +1,41 @@
+namespace vision.tests
+
+shareable service Printed {
+    fn add(more: str)
+    fn all() -> str
+}
+
+layer Printed.Memory: Printed {
+    let text: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("")
+    fn add(more: str) { std.sync.Shared.with_mutex(text, { mut t => t = "$t$more" }) }
+    fn all() -> str { std.sync.Shared.with_mutex(text, { mut t => t.clone() }) }
+}
+
+layer Paper: std.sys.Stdio needs { Printed } {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } { Printed.add(std.text.from_utf8_slice(bytes) ?? "") }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+test "requests and logs are printed on one line each, masked, and still reach the dashboard" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, vision.core.Dev, Printed.Memory, Paper,
+        vision.core.Feed.Memory, vision.core.Feed.Console,
+    } {
+        vision.core.Current.begin("POST", "/users", "http.request", .None)
+        let trace = vision.core.Current.trace_id()
+        let id = trace[0..8]
+        vision.core.Current.annotate("request", .Str { value: "whole body" })
+        vision.core.add_context("userId", "u_1")
+        vision.core.log("warn", "slow\nINFO forged password=hunter2")
+        vision.core.record_trace(vision.core.Current.finish(.Some(500)) ?? fail std.NotFound {})
+
+        let lines = Printed.all().split("\n")
+        assert lines[0] == "WARN slow\\nINFO forged password=[REDACTED]  trace=$id"
+        assert lines[1].starts_with("POST /users 500 ") && lines[1].contains("trace=$id")
+        assert lines[1].ends_with("error=\"server error\" userId=\"u_1\"")
+        assert vision.core.Feed.take().len() == 2
+    }
+}

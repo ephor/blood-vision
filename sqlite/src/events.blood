@@ -1,0 +1,103 @@
+namespace vision.sqlite
+
+/// How long a handler may work on a message before it is handed out again.
+const LEASE_MS: u64 = 300_000
+
+@derive(sql.Row)
+struct EventRow { id: i64, topic: str, payload: str, attempt: i64, not_before: i64, source: str, trace_id: str }
+
+@derive(sql.Row)
+struct TopicRow { topic: str, pending: i64, completed: i64, failed: i64, last_error: Option<str> }
+
+@derive(sql.Row)
+struct SourceRow { source: str }
+
+/// The message queue in the provided `sql.Db`. A message leaves the file only when it is completed
+/// or out of attempts, so one that a crash interrupted is delivered again after five minutes:
+/// handlers must cope with a repeat.
+pub layer Events: vision.queue.Events needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+    let _ready: () = create_tables()?
+
+    fn push(message: vision.queue.EventMessage) -> u64 fails { vision.queue.QueueError } {
+        let saved = try save_event(message)
+        match saved {
+            .Ok { value } => value
+            .Err { error } => fail vision.queue.QueueError { message: "$error" }
+        }
+    }
+
+    fn take(now_ms: u64) -> Option<vision.queue.EventMessage> {
+        let taken = try lease_event(now_ms)
+        match taken {
+            .Ok { value } => value.clone()
+            .Err { error } => { complain(error); .None }
+        }
+    }
+
+    fn complete(message: vision.queue.EventMessage) { report(try finish_event(message, .None)) }
+
+    fn reject(message: vision.queue.EventMessage, error: str, retry_at: Option<u64>) {
+        if retry_at is .Some(when) { report(try retry_event(message, error, when)) }
+        else { report(try finish_event(message, .Some(error.clone()))) }
+    }
+
+    fn stats() -> Vec<vision.queue.TopicStats> {
+        let found = try topic_stats()
+        match found {
+            .Ok { value } => [t.clone() for t in value]
+            .Err { error } => { complain(error); [] }
+        }
+    }
+}
+
+fn save_event(m: vision.queue.EventMessage) -> u64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> u64 {
+        let _ = tx.exec(sql"INSERT INTO vision_topics(topic) VALUES(${m.topic}) ON CONFLICT DO NOTHING")?
+        if !m.source.is_empty() {
+            let _ = tx.exec(sql"INSERT INTO vision_sources(topic, source) VALUES(${m.topic}, ${m.source}) ON CONFLICT DO NOTHING")?
+        }
+        tx.scalar<i64>(sql"INSERT INTO vision_events(topic, payload, attempt, not_before, source, trace_id) VALUES(${m.topic}, ${m.payload}, ${m.attempt.to_i64()}, ${whole(m.not_before)}, ${m.source}, ${m.trace_id}) RETURNING id")?.to_u64()
+    })?
+}
+
+fn lease_event(now_ms: u64) -> Option<vision.queue.EventMessage> needs { sql.Db } fails { sql.Error } {
+    let now = whole(now_ms)
+    let until = whole(now_ms + LEASE_MS)
+    let found = sql"UPDATE vision_events SET not_before = $until WHERE id = (SELECT id FROM vision_events WHERE not_before <= $now ORDER BY id LIMIT 1) RETURNING id, topic, payload, attempt, not_before, source, trace_id".returning_opt<EventRow>()?
+    let .Some(r) = found else { return .None }
+    .Some(vision.queue.EventMessage {
+        id: r.id.to_u64(), topic: r.topic.clone(), payload: r.payload.clone(), attempt: r.attempt.to_u32(),
+        not_before: now_ms, source: r.source.clone(), trace_id: r.trace_id.clone(),
+    })
+}
+
+/// Counts the message as completed, or as failed with `error`, and deletes it.
+fn finish_event(m: vision.queue.EventMessage, error: Option<str>) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        let gone = tx.exec(sql"DELETE FROM vision_events WHERE id = ${whole(m.id)}")?
+        if gone == 0 { return 0 }
+        if error is .Some(text) {
+            tx.exec(sql"UPDATE vision_topics SET failed = failed + 1, last_error = $text WHERE topic = ${m.topic}")?
+        } else {
+            tx.exec(sql"UPDATE vision_topics SET completed = completed + 1 WHERE topic = ${m.topic}")?
+        }
+    })?
+}
+
+fn retry_event(m: vision.queue.EventMessage, error: str, at: u64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE vision_topics SET last_error = $error WHERE topic = ${m.topic}".exec()?
+    sql"UPDATE vision_events SET attempt = attempt + 1, not_before = ${whole(at)} WHERE id = ${whole(m.id)}".exec()?
+}
+
+fn topic_stats() -> Vec<vision.queue.TopicStats> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT topic, (SELECT count(*) FROM vision_events e WHERE e.topic = t.topic) AS pending, completed, failed, last_error FROM vision_topics t ORDER BY rowid".query_as<TopicRow>()?
+    let out: Vec<vision.queue.TopicStats> = []
+    for r in rows {
+        let sources = sql"SELECT source FROM vision_sources WHERE topic = ${r.topic} ORDER BY rowid".query_as<SourceRow>()?
+        out.push(vision.queue.TopicStats {
+            topic: r.topic.clone(), pending: r.pending.to_u64(), completed: r.completed.to_u64(), failed: r.failed.to_u64(),
+            last_error: r.last_error.clone(), sources: [s.source.clone() for s in sources],
+        })
+    }
+    out
+}

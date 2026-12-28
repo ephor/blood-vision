@@ -1,0 +1,78 @@
+namespace panel
+
+pub struct MissingParam { pub name: str }
+
+/// The inputs a form can offer. A route reported without parameters still has those in its path.
+pub fn route_params(route: Route) -> Vec<Param> {
+    let known = [p.clone() for p in route.params if p.location != "cookie"]
+    if !known.is_empty() { return known }
+    let out: Vec<Param> = []
+    for part in route.path.split("/") {
+        let name = param_name(part)
+        if !name.is_empty() { out.push(Param { name, location: "path", required: true }) }
+    }
+    out
+}
+
+/// The name in `{id}`, `{rest...}` or `:id`, else an empty string.
+fn param_name(part: str) -> str {
+    let n = part.len()
+    if n > 1 && part.starts_with(":") { return part[1..n].clone() }
+    if n > 2 && part.starts_with("{") && part.ends_with("}") { return part[1..n - 1].clone().replace("...", "").replace("*", "").clone() }
+    ""
+}
+
+/// Whether `path` is a request to the route `pattern`.
+pub fn path_matches(pattern: str, path: str) -> bool {
+    let want = pattern.split("/")
+    let got = path.split("/")
+    for i in 0..want.len() {
+        if i >= got.len() { return false }
+        if want[i].contains("...") || want[i].contains("*") { return true }
+        if param_name(want[i]).is_empty() && want[i] != got[i] { return false }
+    }
+    want.len() == got.len()
+}
+
+pub fn takes_body(d: Draft) -> bool {
+    for p in d.route.params { if is_body(p) { return true } }
+    d.route.method == "POST" || d.route.method == "PUT" || d.route.method == "PATCH"
+}
+
+fn is_body(p: Param) -> bool { p.location == "body" || p.location == "form" || p.location == "raw" }
+
+pub fn build_request(d: Draft, api_url: str, token: str) -> Request fails { MissingParam } {
+    let path = ""
+    let joint = ""
+    for part in d.route.path.split("/") {
+        let name = if d.custom { "" } else { param_name(part) }
+        let next = part.clone()
+        for i in 0..d.route.params.len() {
+            if !name.is_empty() && d.route.params[i].name == name { next = query(d.values[i]) }
+        }
+        if !name.is_empty() && next.is_empty() { fail MissingParam { name } }
+        path = "$path$joint$next"
+        joint = "/"
+    }
+    let url = "$api_url$path"
+    let headers: Vec<Header> = []
+    let content_type = "application/json"
+    let mark = "?"
+    for i in 0..d.route.params.len() {
+        let p = d.route.params[i]
+        if p.location == "form" { content_type = "application/x-www-form-urlencoded" }
+        if p.location == "raw" { content_type = "text/plain" }
+        if is_body(p) || p.location == "path" { continue }
+        if d.values[i].is_empty() {
+            if p.required { fail MissingParam { name: p.name.clone() } }
+            continue
+        }
+        if p.location == "header" { headers.push(Header { name: p.name.clone(), value: d.values[i].clone() }) }
+        if p.location == "query" {
+            url = "$url$mark${query(p.name)}=${query(d.values[i])}"
+            mark = "&"
+        }
+    }
+    if !token.is_empty() { headers.push(Header { name: "Authorization", value: "Bearer $token" }) }
+    Request { tag: TAG_CALL, method: d.route.method.clone(), url, body: d.body.clone(), content_type, headers }
+}

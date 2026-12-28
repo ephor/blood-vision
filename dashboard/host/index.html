@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<base href="/ui/">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Blood Vision</title>
+<link rel="icon" href="data:,">
+<style>
+  * { box-sizing:border-box }
+  :root { color-scheme:dark; --ink:#ededee; --focus:#dee2e7; color:var(--ink); background:#0f0f11; font:13px system-ui,sans-serif }
+  :root[data-theme=light] { color-scheme:light; --ink:#111113; --focus:#55555c; background:#fff }
+  body { margin:0 }
+  #surface { position:relative; height:100vh; overflow:hidden; user-select:none; outline:none }
+  canvas,#access,#access-overlay,:is(#access,#access-overlay) button { position:absolute; inset:0; width:100%; height:100%; pointer-events:none }
+  :is(#access,#access-overlay) input { position:absolute; top:0; left:0; pointer-events:auto; user-select:text; background:transparent;
+    border:0; padding:0 10px; font:13px system-ui; color:var(--ink); min-width:0; outline:none }
+  :is(#access,#access-overlay) input:focus-visible { outline:1.5px solid var(--focus); border-radius:6px }
+  :is(#access,#access-overlay) button { background:none; padding:0; border:0; color:inherit }
+  :is(#access,#access-overlay):not(.pointer-focus) button:focus-visible { outline:1.5px solid var(--focus); outline-offset:-1px; border-radius:6px }
+  #outline { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap }
+  #editor { width:min(720px,92vw); padding:16px; border:1px solid color-mix(in srgb,var(--ink) 18%,transparent); border-radius:10px;
+    color:var(--ink); background:#17171a }
+  :root[data-theme=light] #editor { background:#fff }
+  #editor::backdrop { background:rgb(0 0 0 / .5) }
+  #editor label { display:block; margin-bottom:8px; font-weight:600 }
+  #editor textarea { width:100%; height:min(420px,60vh); padding:12px; resize:vertical; tab-size:2; font:13px ui-monospace,monospace;
+    color:inherit; background:transparent; border:1px solid color-mix(in srgb,var(--ink) 18%,transparent); border-radius:8px }
+  #editor menu { display:flex; justify-content:flex-end; gap:8px; margin:12px 0 0; padding:0 }
+  #editor button { padding:8px 14px; font:600 13px system-ui; color:inherit; background:transparent;
+    border:1px solid color-mix(in srgb,var(--ink) 18%,transparent); border-radius:8px }
+  #editor button[value=apply] { color:#fff; background:#c2263a; border-color:transparent }
+  #error { position:fixed; left:20px; bottom:20px; margin:0; color:#ffb6b5 }
+</style>
+<div id="surface" role="group" aria-label="Blood Vision dashboard" data-capture-scroll="true">
+  <canvas id="back"></canvas>
+  <canvas id="labels"></canvas>
+  <div id="access"></div>
+</div>
+<section id="outline" aria-label="Page contents"></section>
+<dialog id="editor" aria-labelledby="editor-label">
+  <form method="dialog">
+    <label id="editor-label" for="editor-text">JSON body</label>
+    <textarea id="editor-text" spellcheck="false" autocapitalize="off"></textarea>
+    <menu><button value="cancel" formnovalidate>Cancel</button><button value="apply">Apply</button></menu>
+  </form>
+</dialog>
+<p id="error" role="alert" hidden></p>
+<script type="module" src="bridge.js"></script>
+</html>

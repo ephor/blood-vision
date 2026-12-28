@@ -1,0 +1,69 @@
+namespace vision.sqlite
+
+fn sample(id: str, path: str, status: u16) -> vision.core.Trace {
+    vision.core.Trace {
+        id: id.clone(), timestamp: 10, method: "GET", path: path.clone(), status_code: .Some(status), duration: .Some(1.5),
+        spans: [vision.core.Span { id: "s", trace_id: id.clone(), name: "root", start_time: 10 }],
+    }
+}
+
+fn message(topic: str) -> vision.queue.EventMessage {
+    vision.queue.EventMessage { id: 0, topic: topic.clone(), payload: "{}", source: "POST /x", trace_id: "t" }
+}
+
+test "traces and logs are filtered like in memory and cut to the limits" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, vision.core.Settings.Of("t", 3, 2), sql.sqlite.Memory, Store } {
+        for i in 0..5 { vision.core.Store.add_trace(sample("t$i", "/a_$i", if i == 4 { 500 } else { 200 })) }
+        let all = vision.core.Store.traces(vision.core.TraceFilter {})
+        assert [t.id.clone() for t in all] == ["t4", "t3", "t2"] && all[0].spans.len() == 1
+        assert vision.core.Store.traces(vision.core.TraceFilter { status: .Some(500) }).len() == 1
+        assert vision.core.Store.traces(vision.core.TraceFilter { path: .Some("a%") }).is_empty()
+        assert vision.core.Store.traces(vision.core.TraceFilter { path: .Some("/a_"), min_duration: .Some(1.0), limit: 2 }).len() == 2
+        assert vision.core.Store.trace("t3") is .Some && vision.core.Store.trace("t0") is .None
+        for text in ["one", "two", "Two"] {
+            vision.core.Store.add_log(vision.core.LogEntry { id: text.clone(), timestamp: 1, level: "info", message: text.clone(), trace_id: .Some("t3") })
+        }
+        assert [l.message.clone() for l in vision.core.Store.logs(vision.core.LogFilter {})] == ["Two", "two"]
+        assert vision.core.Store.logs(vision.core.LogFilter { search: .Some("two"), trace_id: .Some("t3") }).len() == 1
+        vision.core.Store.clear_traces()
+        vision.core.Store.clear_logs()
+        assert vision.core.Store.traces(vision.core.TraceFilter {}).is_empty() && vision.core.Store.logs(vision.core.LogFilter {}).is_empty()
+    }
+}
+
+test "a message is leased, retried, counted, and handed out again when its worker is gone" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, Events } {
+        let first = vision.queue.Events.push(message("a"))?
+        let _ = vision.queue.Events.push(message("b"))?
+        let taken = vision.queue.Events.take(100) ?? fail std.NotFound {}
+        assert taken.id == first && taken.source == "POST /x" && taken.trace_id == "t"
+        assert (vision.queue.Events.take(100) ?? fail std.NotFound {}).topic == "b"
+        assert vision.queue.Events.take(100) is .None
+        let again = vision.queue.Events.take(100 + LEASE_MS) ?? fail std.NotFound {}
+        assert again.id == first
+        vision.queue.Events.reject(again, "busy", .Some(200))
+        let retried = vision.queue.Events.take(200) ?? fail std.NotFound {}
+        assert retried.id == first && retried.attempt == 1
+        vision.queue.Events.reject(retried, "gave up", .None)
+        let b = message("b")
+        b.id = first + 1
+        vision.queue.Events.complete(b)
+        vision.queue.Events.complete(b)
+        let stats = vision.queue.Events.stats()
+        assert stats[0].failed == 1 && stats[0].pending == 0 && stats[0].last_error == .Some("gave up") && stats[0].sources == ["POST /x"]
+        assert stats[1].completed == 1 && stats[1].pending == 0
+    }
+}
+
+test "traces and events are there after a restart" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        provide { std.sys.Stdio.Null, vision.core.Settings.Named("t"), sql.sqlite.Open("/vision.db", .{}), Store, Events } {
+            vision.core.Store.add_trace(sample("kept", "/kept", 200))
+            let _ = vision.queue.Events.push(message("a"))?
+        }
+        provide { std.sys.Stdio.Null, vision.core.Settings.Named("t"), sql.sqlite.Open("/vision.db", .{}), Store, Events } {
+            assert vision.core.Store.trace("kept") is .Some
+            assert (vision.queue.Events.take(1) ?? fail std.NotFound {}).topic == "a"
+        }
+    }
+}

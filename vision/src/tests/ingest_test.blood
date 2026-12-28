@@ -1,0 +1,27 @@
+namespace vision.tests
+
+const BATCH: str = r#"{"service":"billing","traces":[{"id":"V1StGXR8","timestamp":1700000000000,"method":"GET","path":"/invoices","statusCode":200,"duration":12.5,"spans":[{"id":"s1","traceId":"V1StGXR8","name":"http.request","startTime":1700000000000,"attributes":{"http.method":"GET"},"events":[]}],"metadata":{"plan":"pro"}}],"logs":[{"id":"l1","timestamp":1700000000001,"level":"info","message":"hi","args":["hi"]}],"routes":[{"method":"GET","path":"/invoices","handler":"list","middleware":[]}]}"#
+
+test "ingest stores traces, logs and routes from an external backend" {
+    provide { Core, Plain, vision.http.Ingest("key") } {
+        assert http.call_req(http.TestReq.post("/_vision/ingest").body_json(BATCH)).status == 401
+        assert all_traces().is_empty()
+
+        let res = http.call_req(http.TestReq.post("/_vision/ingest").bearer("key").body_json(BATCH))
+        assert res.status == 202
+        assert res.json<vision.http.IngestReply>()? == vision.http.IngestReply { traces: 1, logs: 1 }
+        let t = vision.core.Store.trace("V1StGXR8") ?? fail std.NotFound {}
+        assert t.duration == .Some(12.5) && t.spans.len() == 1
+        assert std.json.encode(t.metadata) == r#"{"plan":"pro","service":"billing"}"#
+        assert vision.core.Registry.routes()[0].service == "billing"
+        assert http.call_req(http.TestReq.get("/ok")).status == 200
+    }
+}
+
+test "ingest refuses a malformed batch and stores nothing" {
+    provide { Core, Plain, vision.http.Ingest("") } {
+        let res = http.call_req(http.TestReq.post("/_vision/ingest").body_json(r#"{"traces":[{"id":1}]}"#))
+        assert res.status == 422
+        assert all_traces().is_empty()
+    }
+}

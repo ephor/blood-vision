@@ -1,0 +1,63 @@
+namespace vision.core
+
+/// One service seen calling another. `kind` says what the caller is: `service`, `event` or `cron`.
+@derive(std.Json, Eq, Show)
+pub struct CallMeta {
+    @std.Json(rename_all: "camelCase") pub kind: str,
+    pub caller: str,
+    pub service: str,
+    pub action: str,
+}
+
+struct Owner { kind: str, name: str }
+
+/// Compares `OrderItems`, `order_items` and `order-items` as equal.
+fn plain_name(name: str) -> str { name.replace("_", "").replace("-", "").lower() }
+
+/// The service in a span name such as `orders.create`, spelled as in `routes` when it has endpoints.
+fn service_of(name: str, routes: Vec<RouteMeta>) -> Option<str> {
+    let parts = name.split(".")
+    if parts.len() < 2 || parts[0].is_empty() { return .None }
+    for r in routes { if plain_name(r.service) == plain_name(parts[0]) { return .Some(r.service.clone()) } }
+    .Some(parts[0].clone())
+}
+
+fn root_owner(t: Trace, routes: Vec<RouteMeta>) -> Option<Owner> {
+    if t.method == "JOB" {
+        let at = t.path.find("/") ?? return .None
+        return .Some(Owner { kind: t.path[0..at].clone(), name: t.path[at + 1..t.path.len()].clone() })
+    }
+    let source = source_of(t)
+    for r in routes { if "${r.method} ${r.path}" == source { return .Some(Owner { kind: "service", name: r.service.clone() }) } }
+    .None
+}
+
+fn add_calls(mut out: Vec<CallMeta>, t: Trace, routes: Vec<RouteMeta>) {
+    let owners: Map<str, Owner> = Map.new()
+    for i in 0..t.spans.len() {
+        let s = t.spans[i]
+        if i == 0 {
+            if root_owner(t, routes) is .Some(root) { owners.insert(s.id.clone(), root.clone()) }
+            continue
+        }
+        let parent = s.parent_id ?? ""
+        let above: Option<Owner> = if owners.contains(parent) { .Some((owners.get(parent) ?? continue).clone()) } else { .None }
+        let .Some(name) = service_of(s.name, routes) else {
+            if above is .Some(o) { owners.insert(s.id.clone(), o.clone()) }
+            continue
+        }
+        owners.insert(s.id.clone(), Owner { kind: "service", name: name.clone() })
+        let .Some(caller) = above else { continue }
+        if caller.kind == "service" && caller.name == name { continue }
+        let dot = s.name.find(".") ?? continue
+        let call = CallMeta { kind: caller.kind.clone(), caller: caller.name.clone(), service: name.clone(), action: s.name[dot + 1..s.name.len()].clone() }
+        if !out.contains(call) { out.push(move call) }
+    }
+}
+
+/// Who calls whom in `traces`, read from spans named `service.action`.
+pub fn calls(traces: Vec<Trace>, routes: Vec<RouteMeta>) -> Vec<CallMeta> {
+    let out: Vec<CallMeta> = []
+    for t in traces { add_calls(mut out, t, routes) }
+    out
+}

@@ -1,0 +1,28 @@
+namespace vision.http
+
+/// Answers every failure as JSON. A [[ValidationError]] keeps its field and message.
+pub layer ErrorHandler: http.App needs { http.App, vision.core.Current } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let res = http.App.handle(mut req)
+        if res.status == 422 {
+            if vision.core.Current.context(VALIDATION) is .Some(note) { return refused(note) }
+        }
+        if res.status >= 400 { res.into_json_error() } else { res }
+    }
+}
+
+@derive(std.Json)
+struct Refusal { code: str, message: str, field: str }
+
+fn refused(note: std.json.Value) -> http.Response {
+    http.Response.json(422, Refusal { code: "validation_failed", message: text_of(note, "message"), field: text_of(note, "field") })
+}
+
+fn text_of(note: std.json.Value, key: str) -> str {
+    let found = note.get(key) ?? std.json.Value.Null
+    if found is .Str { value } { value.clone() } else { "" }
+}

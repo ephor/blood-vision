@@ -1,0 +1,174 @@
+namespace panel
+
+test "clock and millis format in the viewer's time" {
+    assert clock(1_700_000_000_000, 0) == "22:13:20"
+    assert clock(1_700_000_000_000, 120) == "00:13:20"
+    assert clock(1_700_000_000_000, -300) == "17:13:20"
+    assert clock(0, 0) == "-"
+    assert millis(0.206) == "0.21 ms" && millis(9.999) == "10.00 ms" && millis(1234.5) == "1235 ms"
+}
+
+test "pretty indents JSON and leaves other text as lines" {
+    assert pretty_text(r#"{"a":[1,{}],"b":"x"}"#) == ["{", "  \"a\": [", "    1,", "    {}", "  ],", "  \"b\": \"x\"", "}"]
+    assert pretty_text("not json\nat all") == ["not json", "at all"]
+}
+
+test "the traces and logs pages ask with their filters escaped" {
+    let m = Model { page: page_index(Page.Traces), path_filter: " /a&b ", status_filter: "5x" }
+    m.reload()
+    assert m.outbox[0].url == "/api/traces?path=%2Fa%26b"
+    m.status_filter = "500"
+    m.reload()
+    assert m.outbox[1].url == "/api/traces?path=%2Fa%26b&status=500"
+    m.page = page_index(Page.Logs)
+    m.level = 4
+    m.reload()
+    assert m.outbox[2].url == "/api/logs?search=&level=error"
+}
+
+test "answers fill the model, and failures leave the old data with a message" {
+    let m = Model {}
+    m.arrived(TAG_LOGS, 200, 1.0, r#"[{"id":"1","timestamp":5,"level":"info","message":"hi","extra":true}]"#)
+    assert m.logs.len() == 1 && m.error == ""
+    m.arrived(TAG_LOGS, 0, 0.0, "")
+    assert m.logs.len() == 1 && !m.error.is_empty()
+    m.arrived(TAG_LOGS, 200, 1.0, "<html>")
+    assert m.logs.len() == 1 && !m.error.is_empty()
+}
+
+test "a live event reloads only the page it concerns" {
+    let m = Model { page: page_index(Page.Traces) }
+    m.arrived(TAG_FEED, 200, 0.0, "log.entry")
+    assert m.outbox.is_empty()
+    m.arrived(TAG_FEED, 200, 0.0, "trace.new")
+    assert m.outbox.len() == 1 && m.outbox[0].tag == TAG_TRACES
+}
+
+fn endpoint() -> Route {
+    Route { method: "GET", path: "/users/{id}/posts", params: [
+        Param { name: "id", location: "path", required: true }, Param { name: "tag", location: "query" },
+        Param { name: "X-Team", location: "header" },
+    ] }
+}
+
+test "a request is built from the form" {
+    let d = Draft { route: endpoint(), values: ["a/b", "x y", "core"] }
+    let r = build_request(d, "http://api", "t0k")?
+    assert r.url == "http://api/users/a%2Fb/posts?tag=x%20y"
+    assert r.headers.len() == 2 && r.headers[0].name == "X-Team" && r.headers[1].value == "Bearer t0k"
+    d.values = ["", "", ""]
+    assert (try build_request(d, "http://api", "")).is_err()
+    d.values = ["1", "", ""]
+    assert build_request(d, "http://api", "")?.url == "http://api/users/1/posts"
+    let custom = Draft { route: Route { method: "GET", path: "/any?x={1}" }, custom: true }
+    assert build_request(custom, "http://api", "")?.url == "http://api/any?x={1}"
+}
+
+test "path parameters are found and traces are matched to their route" {
+    assert [p.name.clone() for p in route_params(Route { method: "GET", path: "/a/{id}/:slug" })] == ["id", "slug"]
+    assert path_matches("/users/{id}", "/users/7") && path_matches("/users", "/users")
+    assert !path_matches("/users/{id}", "/users/7/posts") && !path_matches("/users", "/users/7")
+    assert path_matches("/files/{rest...}", "/files/a/b")
+}
+
+test "each endpoint keeps its own draft, and a late answer is dropped" {
+    let m = Model {}
+    m.arrived(TAG_ROUTES, 200, 1.0, r#"[{"method":"GET","path":"/a"},{"method":"POST","path":"/b"}]"#)
+    m.edit_draft({ mut d => d.body = "one" })
+    m.send()
+    m.pick_route(1)
+    m.arrived(TAG_CALL, 200, 1.0, "late")
+    assert (m.draft ?? fail std.NotFound {}).status == 0
+    m.pick_route(0)
+    assert (m.draft ?? fail std.NotFound {}).body == "one"
+}
+
+test "the overview groups routes by service and cuts long lists" {
+    let routes = [Route { method: "GET", path: "/$i", service: if i < 7 { "A" } else { "B" } } for i in 0..8]
+    let nodes = service_nodes(routes)
+    assert nodes.len() == 2 && nodes[0].rows == ["GET /0", "GET /1", "GET /2", "GET /3", "3 more"]
+    assert nodes[1].title == "B" && nodes[1].rows == ["GET /7"]
+}
+
+test "p95 leaves out the slowest twentieth" {
+    let rows = [Row { trace_id: "", timestamp: 0, method: "GET", path: "/", duration: .Some((i + 1).to_f64()) } for i in 0..100]
+    assert p95(rows) == 95.0 && p95([]) == 0.0 && p95([rows[6].clone()]) == 7.0
+}
+
+test "switching the theme tells the page" {
+    let m = Model {}
+    let _ = on(mut m, Msg.Theme { index: 1 }, ui.Cmds.new<Msg>())
+    assert !m.dark && m.outbox[0].tag == TAG_THEME && m.outbox[0].url == "light"
+}
+
+test "the memory readings keep a window, and a tick asks on the overview only" {
+    let m = Model {}
+    for i in 0..SAMPLES + 2 { m.arrived(TAG_RESOURCES, 200, 1.0, "{\"cpuPercent\":0.5,\"rssBytes\":${i + 1}}") }
+    assert m.samples.len() == SAMPLES && m.samples[0].rss_bytes == 3
+    m.arrived(TAG_TICK, 200, 0.0, "")
+    assert m.outbox.len() == 1 && m.outbox[0].url == "/api/resources"
+    m.page = page_index(Page.Logs)
+    m.arrived(TAG_TICK, 200, 0.0, "")
+    assert m.outbox.len() == 1
+    assert percent(0.44) == "0.4%" && percent(123.0) == "123%" && megabytes(10_485_760) == "10 MB"
+}
+
+test "the body goes to the page's editor and comes back" {
+    let m = Model { draft: .Some(Draft { route: endpoint(), body: "{}" }) }
+    let _ = on(mut m, Msg.EditBody, ui.Cmds.new<Msg>())
+    assert m.outbox[0].tag == TAG_EDIT && m.outbox[0].body == "{}"
+    m.arrived(TAG_EDIT, 200, 0.0, "[\n  1\n]")
+    assert (m.draft ?? fail std.NotFound {}).body == "[\n  1\n]"
+}
+
+test "an event is traced to the service whose endpoint emitted it" {
+    let routes: Vec<Route> = [
+        Route { method: "GET", path: "/users/{id}", service: "Users" }, Route { method: "POST", path: "/orders", service: "Orders" },
+    ]
+    let names: Vec<str> = ["Users", "Orders"]
+    assert emitter(names, routes, "POST /orders") == .Some(1) && emitter(names, routes, "GET /users/7") == .Some(0)
+    assert emitter(names, routes, "GET /orders") is .None && emitter(names, routes, "cron/tick") is .None
+}
+
+test "a shared path moves to the service, and a long rest folds without losing text" {
+    assert base_path(["/inventory/stock/{sku}", "/inventory/stock/{sku}/reserve"]) == "/inventory/stock"
+    assert base_path(["/orders", "/orders/{id}"]) == "" && base_path(["/orders"]) == "" && base_path(["/", "/a"]) == ""
+    assert fold("POST /{sku}/reserve", 12) == ["POST /{sku}", "/reserve"]
+    assert fold("abcdefgh", 3) == ["abc", "def", "gh"] && fold("/a", 9) == ["/a"] && fold("event a runs mail", 12) == ["event a ", "runs mail"]
+}
+
+fn call(kind: str, caller: str, service: str) -> Call { Call { kind: kind.clone(), caller: caller.clone(), service: service.clone(), action: "run" } }
+
+test "the map puts a service to the right of its callers and survives circles" {
+    let m = Model { routes: [Route { method: "POST", path: "/orders", service: "Orders" }, Route { method: "GET", path: "/stock", service: "Stock" }] }
+    m.queues.events = [Topic { topic: "order.created", sources: ["POST /orders"] }]
+    m.calls = [call("service", "Orders", "Stock"), call("event", "order.created", "mail"), call("event", "order.created", "Orders")]
+    let g = graph(m)
+    let names = [[n.title.clone() for n in c if n.kind != Kind.Lane] for c in g.columns]
+    assert names == [["gateway"], ["Orders"], ["Pub/Sub", "Stock"], ["mail"]]
+    let both = [w.clone() for w in g.wires if w.forth && w.back]
+    assert both.len() == 1 && both[0].column == 1
+    assert g.wires.len() == 6
+    assert call_lines(m.calls)[0] == "Orders calls Stock: run"
+}
+
+test "the outline says what the page shows" {
+    let m = Model { page: page_index(Page.PubSub) }
+    m.queues.events = [Topic { topic: "user.created", completed: 2, sources: ["POST /users"] }]
+    assert outline(m) == ["Pub/Sub", "user.created, emitted by POST /users, 0 pending, 2 done, 0 failed"]
+    let t = Trace { id: "a", timestamp: 0, method: "JOB", path: "event/x", metadata: .Some(std.json.Value.parse(r#"{"causedBy":"b"}"#)?) }
+    assert caused_by(t) == "b"
+}
+
+fn line(text: str, span: str) -> Log {
+    Log { id: text.clone(), timestamp: 0, level: "info", message: text.clone(), span_id: if span == "" { .None } else { .Some(span.clone()) } }
+}
+
+test "logs are grouped by the span that wrote them" {
+    let t = Trace {
+        id: "t", timestamp: 0, method: "GET", path: "/", logs: [line("1", "a"), line("2", "b"), line("3", "a"), line("4", "")],
+        spans: [Span { id: "a", name: "orders", start_time: 0 }, Span { id: "b", name: "payments", start_time: 0 }],
+    }
+    let seen = ["${g.name}:${joined([l.message.clone() for l in g.logs])}" for g in log_groups(t)]
+    assert seen == ["orders:1, 3", "payments:2", "no span:4"]
+}

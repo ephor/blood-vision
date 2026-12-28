@@ -1,0 +1,136 @@
+namespace vision.dashboard
+
+@derive(std.Json, Eq, Show)
+pub struct Status {
+    @std.Json(rename_all: "camelCase") pub name: str,
+    pub api_url: str,
+    pub dropped_exports: u64,
+}
+
+/// What `ps` says about this process, zeros where there is no `ps`. The CPU share is of one core.
+@derive(std.Json, Eq, Show)
+pub struct Resources { @std.Json(rename_all: "camelCase") pub cpu_percent: f64 = 0.0, pub rss_bytes: u64 = 0 }
+
+/// `text` is a line such as ` 0.4  10240`: CPU percent, then resident KiB.
+fn parse_usage(text: str) -> Option<Resources> {
+    let parts = [p.clone() for p in text.trim().split(" ") if !p.is_empty()]
+    if parts.len() != 2 { return .None }
+    let cpu_percent = std.num.parse_f64(parts[0]) ?? return .None
+    let kib = std.num.parse_u64(parts[1]) ?? return .None
+    .Some(Resources { cpu_percent, rss_bytes: kib * 1024 })
+}
+
+fn usage() -> Resources needs { std.sys.Process } {
+    let command = std.sys.command("sh")
+    command.timeout_ns = 2_000_000_000
+    command.args = ["-c", r#"ps -o %cpu=,rss= -p "$PPID""#]
+    let output = std.sys.Process.run(command) ?? return Resources {}
+    parse_usage(output.stdout) ?? Resources {}
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Queues {
+    pub events: Vec<vision.queue.TopicStats>,
+    pub cron: Vec<vision.queue.CronStatus>,
+}
+
+/// Everything the dashboard reads. Parameters outside a path come from the query string.
+@derive(http.Api)
+pub service Api {
+    @http.get(path: "/api/status")
+    fn status() -> Status
+
+    @http.get(path: "/api/resources")
+    fn resources() -> Resources
+
+    /// Newest first; `path` matches as a substring, times are epoch milliseconds.
+    @http.get(path: "/api/traces")
+    fn traces(
+        method: Option<str>, path: Option<str>, status: Option<u16>, trace_id: Option<str>,
+        since: Option<u64>, until: Option<u64>, limit: Option<u64>,
+    ) -> Vec<vision.core.WideEvent>
+
+    @http.get(path: "/api/traces/{id}")
+    fn trace(id: str) -> vision.core.Trace fails { std.NotFound }
+
+    @http.delete(path: "/api/traces", status: 204)
+    fn clear_traces()
+
+    @http.get(path: "/api/logs")
+    fn logs(level: Option<str>, search: Option<str>, trace_id: Option<str>, limit: Option<u64>) -> Vec<vision.core.LogEntry>
+
+    @http.delete(path: "/api/logs", status: 204)
+    fn clear_logs()
+
+    @http.get(path: "/api/routes")
+    fn routes() -> Vec<vision.core.RouteMeta>
+
+    /// Who calls whom in the latest traces.
+    @http.get(path: "/api/calls")
+    fn calls() -> Vec<vision.core.CallMeta>
+
+    @http.get(path: "/api/queues")
+    fn queues() -> Queues
+}
+
+const DEFAULT_LIMIT: u64 = 100
+const MAX_LIMIT: u64 = 1000
+
+fn page_size(asked: Option<u64>) -> u64 { std.num.min<u64>(asked ?? DEFAULT_LIMIT, MAX_LIMIT) }
+
+fn masked(topics: Vec<vision.queue.TopicStats>, names: Vec<str>) -> Vec<vision.queue.TopicStats> {
+    let out = topics.clone()
+    for i in 0..out.len() {
+        if topics[i].last_error is .Some(text) { out[i].last_error = .Some(vision.core.redact_text(text, names)) }
+    }
+    out
+}
+
+/// `api_url` is where the playground sends its requests.
+pub layer Api.Live(move api_url: str): Api needs {
+    vision.core.Settings, vision.core.Store, vision.core.Registry, vision.core.Exporter,
+    vision.queue.Events, vision.queue.Cron, std.sys.Process,
+} {
+    fn status() -> Status {
+        Status {
+            name: vision.core.Settings.service_name(),
+            api_url: api_url.clone(),
+            dropped_exports: vision.core.Exporter.dropped(),
+        }
+    }
+
+    fn resources() -> Resources { usage() }
+
+    fn traces(
+        method: Option<str>, path: Option<str>, status: Option<u16>, trace_id: Option<str>,
+        since: Option<u64>, until: Option<u64>, limit: Option<u64>,
+    ) -> Vec<vision.core.WideEvent> {
+        let filter = vision.core.TraceFilter {
+            method: method.clone(), path: path.clone(), status, trace_id: trace_id.clone(),
+            since, until, limit: page_size(limit),
+        }
+        [t.to_wide_event() for t in vision.core.Store.traces(filter)]
+    }
+
+    fn trace(id: str) -> vision.core.Trace fails { std.NotFound } {
+        vision.core.Store.trace(id) ?? fail std.NotFound {}
+    }
+
+    fn clear_traces() { vision.core.Store.clear_traces() }
+
+    fn logs(level: Option<str>, search: Option<str>, trace_id: Option<str>, limit: Option<u64>) -> Vec<vision.core.LogEntry> {
+        vision.core.Store.logs(vision.core.LogFilter {
+            level: level.clone(), search: search.clone(), trace_id: trace_id.clone(), limit: page_size(limit),
+        })
+    }
+
+    fn clear_logs() { vision.core.Store.clear_logs() }
+
+    fn routes() -> Vec<vision.core.RouteMeta> { vision.core.Registry.routes() }
+
+    fn calls() -> Vec<vision.core.CallMeta> {
+        vision.core.calls(vision.core.Store.traces(vision.core.TraceFilter { limit: MAX_LIMIT }), vision.core.Registry.routes())
+    }
+
+    fn queues() -> Queues { Queues { events: masked(vision.queue.Events.stats(), vision.core.Settings.secrets()), cron: vision.queue.Cron.list() } }
+}

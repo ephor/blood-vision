@@ -1,0 +1,149 @@
+namespace vision.core
+
+pub const REDACTED: str = "[REDACTED]"
+
+const DEFAULT_SECRETS: [str; 21] = [
+    "password", "passwd", "pwd", "passphrase", "passwordhash", "secret", "token", "jwt", "authorization", "cookie",
+    "apikey", "accesskey", "privatekey", "secretkey", "signingkey", "credential", "credentials", "sessionid",
+    "cardnumber", "cvv", "ssn",
+]
+
+/// The key names masked unless `Settings` says otherwise.
+pub fn default_secrets() -> Vec<str> { [name.clone() for name in DEFAULT_SECRETS] }
+
+fn fold_key(key: str) -> str {
+    key.lower().replace("_", "").replace("-", "").replace(" ", "")
+}
+
+/// Whether `key` ends in one of `names`, ignoring case, `_` and `-`: `X-Api-Key` and
+/// `userPassword` match, `max_tokens` does not.
+pub fn is_secret(key: str, names: Vec<str>) -> bool {
+    let folded = fold_key(key)
+    for name in names { if folded.ends_with(fold_key(name)) { return true } }
+    false
+}
+
+fn is_word(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+fn is_quote(c: u8) -> bool { c == '"' || c == '\'' }
+
+fn ends_value(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',' || c == ';' || c == '&' || c == ')' || c == '}' || is_quote(c)
+}
+
+/// The bytes of the value assigned to the key that ends at `from`, for `key=value`, `key: value`
+/// and quoted JSON, escaped or not. A `whole_line` value runs to the end of its line.
+fn value_span(text: str, from: u64, whole_line: bool) -> Option<(u64, u64)> {
+    let n = text.len()
+    let i = from
+    while i < n && (text.byte(i) == '\\' || is_quote(text.byte(i)) || text.byte(i) == ' ') { i += 1 }
+    if i >= n || (text.byte(i) != ':' && text.byte(i) != '=') { return .None }
+    i += 1
+    while i < n && text.byte(i) == ' ' { i += 1 }
+    let escaped = i < n && text.byte(i) == '\\'
+    if escaped { i += 1 }
+    if i < n && is_quote(text.byte(i)) {
+        let quote = text.byte(i)
+        let start = i + 1
+        i = start
+        while i < n && text.byte(i) != quote {
+            if text.byte(i) == '\\' {
+                if escaped { break }
+                i += 1
+            }
+            i += 1
+        }
+        return .Some((start, std.num.min<u64>(i, n)))
+    }
+    let start = i
+    if whole_line {
+        while i < n && text.byte(i) != '\n' && text.byte(i) != '\r' { i += 1 }
+    } else {
+        while i < n && !ends_value(text.byte(i)) { i += 1 }
+    }
+    .Some((start, i))
+}
+
+/// Masks the values of secret keys inside free text, and any `Bearer` token.
+pub fn redact_text(text: str, names: Vec<str>) -> str {
+    let n = text.len()
+    let out = ""
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if !is_word(text.byte(i)) { i += 1; continue }
+        let start = i
+        while i < n && is_word(text.byte(i)) { i += 1 }
+        let word = text[start..i]
+        let span: Option<(u64, u64)> = .None
+        if is_secret(word, names) {
+            let folded = fold_key(word)
+            span = value_span(text, i, folded.ends_with("authorization") || folded.ends_with("cookie"))
+        } else if word.lower() == "bearer" && i < n && text.byte(i) == ' ' {
+            let end = i + 1
+            while end < n && !ends_value(text.byte(end)) { end += 1 }
+            if end - i > 8 { span = .Some((i + 1, end)) }
+        }
+        if span is .Some((from, to)) {
+            if to > from {
+                out = "$out${text[copied..from]}$REDACTED"
+                copied = to
+                i = to
+            }
+        }
+    }
+    if copied == 0 { return text.clone() }
+    "$out${text[copied..n]}"
+}
+
+/// Masks every member of `v` with a secret key, at any depth, and secrets inside its strings.
+pub fn redact(v: std.json.Value, names: Vec<str>) -> std.json.Value {
+    match v {
+        .Str { value } => .Str { value: redact_text(value, names) }
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(redact(items.get(i), names)) }
+            .List { items: out }
+        }
+        .Object { keys, values } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..keys.len() {
+                if is_secret(keys.get(i), names) && !values.get(i).is_null() {
+                    out.push(.Str { value: REDACTED.clone() })
+                } else {
+                    out.push(redact(values.get(i), names))
+                }
+            }
+            .Object { keys: keys.clone(), values: out }
+        }
+        _ => v.clone()
+    }
+}
+
+fn redact_member(v: Option<std.json.Value>, names: Vec<str>) -> Option<std.json.Value> {
+    if v is .Some(found) { .Some(redact(found, names)) } else { .None }
+}
+
+pub fn LogEntry.redacted(e: LogEntry, names: Vec<str>) -> LogEntry {
+    let out = e.clone()
+    out.message = redact_text(e.message, names)
+    out.context = redact_member(e.context, names)
+    if e.stack is .Some(stack) { out.stack = .Some(redact_text(stack, names)) }
+    out
+}
+
+pub fn Trace.redacted(t: Trace, names: Vec<str>) -> Trace {
+    let out = t.clone()
+    out.path = redact_text(t.path, names)
+    out.metadata = redact_member(t.metadata, names)
+    out.logs = [e.redacted(names) for e in t.logs]
+    for i in 0..out.spans.len() {
+        out.spans[i].attributes = redact_member(t.spans[i].attributes, names)
+        for j in 0..out.spans[i].events.len() {
+            out.spans[i].events[j].attributes = redact_member(t.spans[i].events[j].attributes, names)
+        }
+    }
+    out
+}

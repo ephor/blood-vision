@@ -1,0 +1,4 @@
+namespace vision.queue
+
+/// For an application without event or cron handlers.
+pub bundle NoJobs = { EventHandler.None, CronHandler.None }

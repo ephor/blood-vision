@@ -1,0 +1,101 @@
+namespace vision.tests
+
+@derive(std.Json, Eq, Show)
+struct Member { name: str, admin: bool }
+
+layer Panel: http.App needs { vision.http.Locals, vision.core.Current, vision.core.Settings, vision.core.Store, vision.core.Feed } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/open", 1)?
+        b.add(.Get, "/admin", 2)?
+        b.add(.Get, "/admin/users/{id}", 3)?
+        b.add(.Get, "/administrators", 4)?
+        b.add(.Get, "/boom", 5)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        vision.core.log("info", "handler")
+        if req.route_id() == 5 { return http.Response.text(500, "broken") }
+        let member = vision.http.local<Member>("member")
+        http.Response.text(200, if member is .Some(m) { m.name.clone() } else { "nobody" })
+    }
+}
+
+layer SignIn: vision.http.Hooks needs { vision.http.Locals } {
+    fn before_handle(mut req: http.Request) -> Option<http.Response> {
+        if (req.bearer() ?? "") != "ada" {
+            return .Some(http.Response.error_json(401, "unauthorized", "sign in first"))
+        }
+        vision.http.put_local("member", Member { name: "Ada", admin: true })
+        .None
+    }
+}
+
+layer Steps: vision.http.Hooks needs { vision.core.Settings, vision.core.Current, vision.core.Store, vision.core.Feed } {
+    fn on_request(mut req: http.Request) -> Option<http.Response> {
+        vision.core.log("info", "on_request")
+        if req.header("X-Stop") is .Some { .Some(http.Response.text(503, "closed")) } else { .None }
+    }
+    fn before_handle(mut _req: http.Request) -> Option<http.Response> { vision.core.log("info", "before_handle"); .None }
+    fn after_handle(_req: http.Request, move res: http.Response) -> http.Response {
+        vision.core.log("info", "after_handle")
+        res.with_header("X-After", "yes")
+    }
+    fn on_error(_req: http.Request, move res: http.Response) -> http.Response {
+        vision.core.log("info", "on_error")
+        res.with_header("X-Error", "seen")
+    }
+    fn finished(_req: http.Request, res: http.Response) { vision.core.log("info", "finished ${res.status}") }
+}
+
+fn steps() -> Vec<str> needs { vision.core.Store } {
+    let out = messages(vision.core.LogFilter {})
+    out.reverse()
+    vision.core.Store.clear_logs()
+    out
+}
+
+test "hooks run in order around the handler" {
+    provide { Core, vision.http.Locals.Memory, Panel, Steps, vision.http.Lifecycle } {
+        let ok = http.call_req(http.TestReq.get("/open"))
+        assert ok.status == 200 && ok.header("X-After") == .Some("yes") && !ok.has_header("X-Error")
+        assert steps() == ["on_request", "before_handle", "handler", "after_handle", "finished 200"]
+
+        let failed = http.call_req(http.TestReq.get("/boom"))
+        assert failed.status == 500 && failed.header("X-Error") == .Some("seen")
+        assert steps() == ["on_request", "before_handle", "handler", "after_handle", "on_error", "finished 500"]
+
+        assert http.call_req(http.TestReq.get("/open").header("X-Stop", "1")).status == 503
+        assert steps() == ["on_request", "on_error", "finished 503"]
+
+        assert http.call_req(http.TestReq.get("/missing")).status == 404
+        assert steps() == ["on_request", "on_error", "finished 404"]
+    }
+}
+
+test "Guard covers its prefix only, however the path is written" {
+    provide { Core, vision.http.Locals.Memory, Panel, SignIn, vision.http.Guard("/admin") } {
+        assert http.call_req(http.TestReq.get("/open")).body_text()? == "nobody"
+        assert http.call_req(http.TestReq.get("/administrators")).status == 200
+        for path in ["/admin", "/admin/users/7", "/%61dmin", "/admin/users/%37?x=1"] {
+            assert http.call_req(http.TestReq.get(path)).status != 200
+            assert http.call_req(http.TestReq.head(path)).status != 200
+        }
+        assert http.call_req(http.TestReq.get("/admin/users/7").bearer("ada")).body_text()? == "Ada"
+    }
+}
+
+test "a local ends with its request, and nested hooks share it" {
+    provide {
+        Core, vision.http.Locals.Memory, Panel, SignIn, vision.http.Guard("/admin"),
+    } {
+        provide { Steps, vision.http.Lifecycle } {
+            assert http.call_req(http.TestReq.get("/admin").bearer("ada")).body_text()? == "Ada"
+            assert steps() == ["on_request", "before_handle", "handler", "after_handle", "finished 200"]
+            assert http.call_req(http.TestReq.get("/open")).body_text()? == "nobody"
+        }
+        vision.http.put_local("member", 1u64)
+        assert vision.http.Locals.get("member") is .None
+        assert vision.http.local<Member>("member") is .None
+    }
+}

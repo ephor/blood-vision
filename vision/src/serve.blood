@@ -1,0 +1,60 @@
+namespace vision
+
+/// Everything for local work, in memory. Add `vision.core.Settings.Named("my-app")` beside it.
+pub bundle Dev = {
+    vision.core.Store.Memory, vision.core.Registry.Memory, vision.core.Current.Memory, vision.core.Exporter.Noop,
+    vision.core.Feed.Memory, vision.queue.Events.Memory, vision.queue.Cron.Memory,
+}
+
+/// For the `needs` of anything that calls `vision.core.log`, `span` or `add_context`.
+pub bundle Telemetry = { vision.core.Settings, vision.core.Current, vision.core.Store, vision.core.Feed }
+
+/// The parts of a deployed service that stay in memory. Provide `Settings`, `Store`, `Events` and
+/// `Exporter` layers beside it.
+pub bundle Prod = { vision.core.Registry.Memory, vision.core.Current.Memory, vision.core.Feed.Memory, vision.queue.Cron.Memory }
+
+/// The port in the environment variable `name`, or `fallback` when it is unset or not a port.
+pub fn env_port(name: str, fallback: u16) -> u16 needs { std.sys.Env } {
+    let port = std.num.parse_u64(std.sys.Env.var(name) ?? "") ?? 0
+    if port > 0 && port <= 65_535 { port.to_u16() } else { fallback }
+}
+
+/// Serves the provided `http.App` on `PORT` (default 3000), the dashboard on `VISION_PORT`
+/// (default 9500), and runs queued events and cron jobs, until the process stops.
+///
+/// @param root the contract of the service behind the provided `http.App`, from `Service.Http.contract()`.
+/// @param parts the contracts of the services mounted in it.
+pub fn serve(root: http.ApiContract, parts: Vec<http.ApiContract>) needs {
+    http.App, vision.core.Settings, vision.core.Current, vision.core.Store, vision.core.Registry,
+    vision.core.Exporter, vision.core.Feed, vision.queue.Events, vision.queue.EventHandler, vision.queue.Cron,
+    vision.queue.CronHandler, std.tasks.Tasks,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Env,
+} fails { std.sys.IoError, http.RouteConflict } {
+    vision.core.register_api(root, parts)
+    let port = env_port("PORT", 3000)
+    std.sys.Stdio.eprintln("api        http://localhost:$port")
+    let dashboard_port = vision.dashboard.port()
+    std.sys.Stdio.eprintln("dashboard  http://localhost:$dashboard_port")
+    // Not `all`: Blood 0.0.25 fails to build it when a provided layer takes a plain parameter.
+    scope {
+        let page = fork { serve_dashboard(dashboard_port, port) }
+        let jobs = fork { vision.queue.run(500) }
+        let traces = fork { vision.core.export_traces(500) }
+        defer { let _ = std.tasks.Task.cancel(move page) }
+        defer { let _ = std.tasks.Task.cancel(move jobs) }
+        defer { let _ = std.tasks.Task.cancel(move traces) }
+        http.serve(port)?
+    }
+}
+
+/// The API keeps running when the dashboard cannot start, for example on a busy port.
+fn serve_dashboard(port: u16, api_port: u16) needs {
+    vision.core.Settings, vision.core.Store, vision.core.Registry, vision.core.Exporter, vision.core.Feed,
+    vision.queue.Events, vision.queue.Cron, std.tasks.Tasks,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process,
+} {
+    try { vision.dashboard.serve(port, "http://localhost:$api_port", "")? } catch {
+        std.sys.IoError { path: _, kind } => std.sys.Stdio.eprintln("dashboard stopped: $kind"),
+        _ => std.sys.Stdio.eprintln("dashboard stopped: conflicting routes"),
+    }
+}

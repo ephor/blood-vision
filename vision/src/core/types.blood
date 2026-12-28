@@ -1,0 +1,129 @@
+namespace vision.core
+
+/// Field names encode as camelCase to match the JSON of `@getvision/core`.
+@derive(std.Json, Show)
+pub struct SpanEvent {
+    @std.Json(rename_all: "camelCase") pub name: str,
+    pub timestamp: u64,
+    pub attributes: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json, Show)
+pub struct Span {
+    @std.Json(rename_all: "camelCase") pub id: str,
+    pub trace_id: str,
+    pub parent_id: Option<str> = .None,
+    pub name: str,
+    pub start_time: u64,
+    pub end_time: Option<u64> = .None,
+    pub duration: Option<f64> = .None,
+    pub attributes: Option<std.json.Value> = .None,
+    pub events: Vec<SpanEvent> = [],
+}
+
+@derive(std.Json, Show)
+pub struct LogEntry {
+    @std.Json(rename_all: "camelCase") pub id: str,
+    pub timestamp: u64,
+    pub level: str,
+    pub message: str,
+    pub context: Option<std.json.Value> = .None,
+    pub source: Option<str> = .None,
+    pub stack: Option<str> = .None,
+    pub trace_id: Option<str> = .None,
+    /// The span that was open when the line was written.
+    pub span_id: Option<str> = .None,
+}
+
+@derive(std.Json, Show)
+pub struct Trace {
+    @std.Json(rename_all: "camelCase") pub id: str,
+    pub timestamp: u64,
+    pub method: str,
+    pub path: str,
+    pub status_code: Option<u16> = .None,
+    pub duration: Option<f64> = .None,
+    pub spans: Vec<Span> = [],
+    pub logs: Vec<LogEntry> = [],
+    pub metadata: Option<std.json.Value> = .None,
+}
+
+/// One flat row per request or job: what the trace list and the live stream carry.
+@derive(std.Json, Show)
+pub struct WideEvent {
+    @std.Json(rename_all: "camelCase") pub trace_id: str,
+    pub timestamp: u64,
+    pub method: str,
+    pub path: str,
+    pub status_code: Option<u16>,
+    pub duration: Option<f64>,
+    pub span_count: u64,
+    pub log_count: u64,
+    pub error: Option<str>,
+    pub metadata: Option<std.json.Value>,
+}
+
+/// One input of a route. `location` is `path`, `query`, `header`, `cookie`, `body`, `form` or `raw`.
+@derive(std.Json, Eq, Show)
+pub struct ParamMeta {
+    @std.Json(rename_all: "camelCase") pub name: str,
+    pub location: str,
+    pub type_name: str = "",
+    pub required: bool = false,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RouteMeta {
+    @std.Json(rename_all: "camelCase") pub method: str,
+    pub path: str,
+    pub handler: str = "",
+    pub service: str = "",
+    pub summary: str = "",
+    pub params: Vec<ParamMeta> = [],
+    pub response_type: str = "",
+}
+
+/// The `error` attribute of the first failed span, else a generic text for a 5xx status.
+pub fn Trace.error(t: Trace) -> Option<str> {
+    for s in t.spans {
+        if s.attributes is .Some(attrs) {
+            let found = attrs.get("error.message") ?? std.json.Value.Null
+            if found is .Str { value } { return .Some(value.clone()) }
+        }
+    }
+    if (t.status_code ?? 0) >= 500 { .Some("server error") } else { .None }
+}
+
+pub fn Trace.to_wide_event(t: Trace) -> WideEvent {
+    WideEvent {
+        trace_id: t.id.clone(),
+        timestamp: t.timestamp,
+        method: t.method.clone(),
+        path: t.path.clone(),
+        status_code: t.status_code,
+        duration: t.duration,
+        span_count: t.spans.len(),
+        log_count: t.logs.len(),
+        error: t.error(),
+        metadata: t.metadata.clone(),
+    }
+}
+
+/// Returns `target` with `key` set to `value`; anything but an object is replaced by a new one.
+pub fn with_member(target: Option<std.json.Value>, key: str, value: std.json.Value) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if target is .Some(v) {
+        if v is .Object { keys: old_keys, values: old_values } {
+            for i in 0..old_keys.len() {
+                if old_keys.get(i) != key {
+                    keys.push(old_keys.get(i).clone())
+                    values.push(old_values.get(i).clone())
+                }
+            }
+        }
+    }
+    keys.push(key.clone())
+    values.push(value.clone())
+    .Object { keys, values }
+}

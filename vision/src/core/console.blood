@@ -1,0 +1,49 @@
+namespace vision.core
+
+/// `text` on one line: a control character would let a request forge log lines or drive a terminal.
+fn one_line(text: str) -> str {
+    let clean = text.replace("\r", "\\r").replace("\n", "\\n").replace("\t", " ")
+    clean.replace("\x1b", "\\x1b")
+}
+
+/// The start of a trace id: enough to search the output by, short enough to read past.
+fn short_id(id: str) -> str { if id.len() > 8 { id[0..8].clone() } else { id.clone() } }
+
+fn log_line(e: LogEntry) -> str {
+    let mark = if e.trace_id is .Some(id) { "  trace=${short_id(id)}" } else { "" }
+    "${e.level.upper()} ${one_line(e.message)}$mark"
+}
+
+/// The context added by the application. `request` stays out: it holds the whole body.
+fn context_text(metadata: Option<std.json.Value>) -> str {
+    let text = ""
+    if metadata is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            if keys.get(i) != "request" { text = "$text ${one_line(keys.get(i))}=${std.json.encode(values.get(i))}" }
+        }
+    }
+    text
+}
+
+fn trace_line(e: WideEvent) -> str {
+    let status = if e.status_code is .Some(code) { " $code" } else { "" }
+    let took = if e.duration is .Some(ms) { " ${std.f64.round(ms * 10.0) / 10.0}ms" } else { "" }
+    let error = if e.error is .Some(text) { " error=${std.json.encode(text)}" } else { "" }
+    "${e.method} ${one_line(e.path)}$status$took  trace=${short_id(e.trace_id)}$error${context_text(e.metadata)}"
+}
+
+/// Prints every finished request, job and log line to standard output, secrets masked, and passes
+/// it on. Provide it after `vision.Dev` or `vision.Prod`; tests leave it out and stay quiet.
+pub layer Feed.Console: Feed needs { Feed, std.sys.Stdio } {
+    fn publish(kind: str, json: str) {
+        let line: Option<str> = match kind {
+            "log.entry" => if (try std.json.decode<LogEntry>(json)) is .Ok(e) { .Some(log_line(e)) } else { .None },
+            "trace.new" => if (try std.json.decode<WideEvent>(json)) is .Ok(e) { .Some(trace_line(e)) } else { .None },
+            _ => .None,
+        }
+        if line is .Some(text) { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$text\n").view_of()) }
+        Feed.publish(kind, json)
+    }
+
+    fn take() -> Vec<FeedEvent> { Feed.take() }
+}

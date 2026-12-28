@@ -1,0 +1,22 @@
+namespace app
+
+/// Ids for whatever a service creates.
+pub shareable service Ids {
+    /// Such as `o_5f2c9a_1`.
+    fn next(prefix: str) -> str
+}
+
+/// Marks the ids with a random part taken once, at the start, so that `next` cannot fail and ids
+/// from different runs do not meet.
+pub layer Ids.PerRun: Ids needs { std.sys.Random } fails { std.os.Errno } {
+    let run: str = run_mark()?
+    let count: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0)
+
+    fn next(prefix: str) -> str { "${prefix}_${run}_${step(count)}" }
+}
+
+fn step(count: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with(count, { a => a.fetch_add(1, .SeqCst) + 1 })
+}
+
+fn run_mark() -> str needs { std.sys.Random } fails { std.os.Errno } { std.enc.hex_str(std.sys.Random.bytes(3)?) }

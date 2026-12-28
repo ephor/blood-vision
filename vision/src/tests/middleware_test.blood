@@ -1,0 +1,102 @@
+namespace vision.tests
+
+layer Plain: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/ok", 0)?
+        b.add(.Get, "/boom", 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        if req.route_id() == 1 { http.Response.text(500, "broken") } else { http.Response.text(200, "fine") }
+    }
+}
+
+test "validators accept good values and reject bad ones" {
+    provide { Core } {
+        assert (try vision.http.email("email", "bad-email")).is_err()
+        assert (try vision.http.email("email", "a@b.co")).is_ok()
+        assert (try vision.http.non_empty("name", "  ")).is_err()
+        assert (try vision.http.min_len("name", "abc", 4)).is_err()
+    }
+}
+
+test "a failed validation answers 422" {
+    provide { Core, vision.queue.Events.Memory, Users.Live, Users.Http.App } {
+        let res = http.call_req(http.TestReq.post("/users").body_json(r#"{"name":"Ada","email":"nope"}"#))
+        assert res.status == 422
+    }
+}
+
+test "BearerAuth lets only the right token through" {
+    provide { Plain, vision.http.BearerAuth("s3cret") } {
+        assert http.call_req(http.TestReq.get("/ok")).status == 401
+        assert http.call_req(http.TestReq.get("/ok").bearer("wrong")).status == 401
+        assert http.call_req(http.TestReq.get("/ok").bearer("s3cret")).status == 200
+    }
+}
+
+test "Cors answers preflights and marks only allowed origins" {
+    provide { Plain, vision.http.Cors(http.CorsConfig { allow_origins: ["http://a.test"] }) } {
+        let pre = http.call_req(http.TestReq.options("/ok").header("Origin", "http://a.test").header("Access-Control-Request-Method", "GET"))
+        assert pre.status == 204
+        let good = http.call_req(http.TestReq.get("/ok").header("Origin", "http://a.test"))
+        assert good.header("Access-Control-Allow-Origin") == .Some("http://a.test")
+        let other = http.call_req(http.TestReq.get("/ok").header("Origin", "http://b.test"))
+        assert !other.has_header("Access-Control-Allow-Origin")
+    }
+}
+
+test "RateLimit is per client and recovers with time" {
+    provide {
+        std.sys.Clock.Test, Plain,
+        vision.http.RateLimit(vision.http.RateLimitConfig { requests: 2, window_ms: 1000 }),
+    } {
+        let from_a = http.TestReq.get("/ok").header("X-Forwarded-For", "10.0.0.1")
+        assert http.call_req(from_a).status == 200
+        assert http.call_req(from_a).status == 200
+        let denied = http.call_req(from_a)
+        assert denied.status == 429
+        assert denied.header("Retry-After") == .Some("1")
+        assert http.call_req(http.TestReq.get("/ok").header("X-Forwarded-For", "10.0.0.2")).status == 200
+        std.sys.Clock.TestControl.advance(std.time.seconds(1))
+        assert http.call_req(from_a).status == 200
+    }
+}
+
+test "ErrorHandler turns errors into JSON and Trace sees what outer layers answer" {
+    provide { Core, Plain, vision.http.ErrorHandler, vision.http.BearerAuth("t"), vision.http.Trace } {
+        let res = http.call_req(http.TestReq.get("/boom").bearer("t"))
+        assert res.status == 500
+        assert res.content_type() == .Some("application/json")
+        assert http.call_req(http.TestReq.get("/ok")).status == 401
+        let traces = all_traces()
+        assert traces.len() == 2
+        assert traces[0].status_code == .Some(401)
+        assert traces[1].error() == .Some("server error")
+    }
+}
+
+test "only pages on this machine may call the application" {
+    provide { Core, vision.queue.Events.Memory, Users.Live, Users.Http.App, vision.http.LocalCors } {
+        for origin in ["http://localhost:9500", "http://127.0.0.1:80"] {
+            let res = http.call_req(http.TestReq.get("/users").header("Origin", origin))
+            assert res.header("Access-Control-Allow-Origin") == .Some(origin)
+        }
+        for origin in ["https://example.com", "http://localhost.example.com", ""] {
+            let res = http.call_req(http.TestReq.get("/users").header("Origin", origin))
+            assert res.header("Access-Control-Allow-Origin") is .None
+        }
+    }
+}
+
+test "a refused input answers 422 with the field and is noted on the trace" {
+    provide { Core, vision.queue.Events.Memory, Users.Live, Users.Http.App, vision.http.ErrorHandler, vision.http.LocalCors, vision.http.Trace } {
+        let res = http.call_req(http.TestReq.post("/users").body_json(r#"{"name":"Ada","email":"nope"}"#))
+        assert res.status == 422
+        assert res.body_text()? == r#"{"code":"validation_failed","message":"must be a valid email address","field":"email"}"#
+        assert std.json.encode(all_traces()[0].metadata).contains("\"validation\"")
+        let broken = http.call_req(http.TestReq.post("/users").body_json(r#"{"name":1,"email":"a@b.co"}"#))
+        assert broken.status == 422 && broken.body_text()?.contains("name")
+    }
+}

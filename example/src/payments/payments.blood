@@ -1,0 +1,16 @@
+/// Charges cards. No endpoints: only other services use it.
+namespace app.payments
+
+@derive(std.Json, Eq, Show)
+pub struct Charge { pub id: str, pub cents: u64 }
+
+@derive(Eq, Show)
+pub struct Declined { pub reason: str }
+
+impl http.Status for Declined {
+    fn status(_e: Self) -> u16 { 402 }
+}
+
+pub service Payments {
+    fn charge(email: str, cents: u64) -> Charge fails { Declined }
+}

@@ -1,0 +1,54 @@
+namespace app.inventory
+
+const FULL: u32 = 10
+
+/// Counts in memory; an article nobody has asked for yet is fully stocked.
+pub layer Inventory.Live: Inventory needs { vision.Telemetry } {
+    let shelves: std.sync.Shared<std.sync.Mutex<Map<str, u32>>> = std.sync.Shared.new_mutex<Map<str, u32>>(Map.new())
+
+    fn stock(sku: str) -> Stock {
+        let left = std.sync.Shared.with_mutex(shelves, { mut m => left_of(m, sku) })
+        Stock { sku: sku.clone(), left }
+    }
+
+    fn reserve(sku: str, quantity: u32) -> Stock fails { OutOfStock } {
+        vision.core.span("inventory.reserve", { =>
+            vision.core.log("debug", "looking for $quantity of $sku")
+            let (left, taken) = std.sync.Shared.with_mutex(shelves, { mut m => take(mut m, sku, quantity) })
+            vision.core.add_context("inventory", Stock { sku: sku.clone(), left })
+            if !taken {
+                vision.core.log("warn", "only $left of $sku left")
+                fail OutOfStock { sku: sku.clone() }
+            }
+            vision.core.log("info", "reserved $quantity, $left left")
+            Stock { sku: sku.clone(), left }
+        })?
+    }
+
+    fn release(sku: str, quantity: u32) {
+        vision.core.span("inventory.release", { =>
+            std.sync.Shared.with_mutex(shelves, { mut m => m.insert(sku.clone(), left_of(m, sku) + quantity) })
+            vision.core.log("info", "put $quantity of $sku back")
+        })
+    }
+}
+
+fn left_of(shelves: Map<str, u32>, sku: str) -> u32 { shelves.get(sku) ?? FULL }
+
+fn take(mut shelves: Map<str, u32>, sku: str, quantity: u32) -> (u32, bool) {
+    let left = left_of(shelves, sku)
+    if quantity > left { return (left, false) }
+    shelves.insert(sku.clone(), left - quantity)
+    (left - quantity, true)
+}
+
+/// Fills the shelf of mugs up again.
+pub layer Restock: vision.queue.CronHandler needs { vision.queue.CronHandler, vision.Telemetry, Inventory } {
+    fn on_cron(name: str) fails { vision.queue.JobError } {
+        if name == "restock" {
+            let missing = FULL - std.num.min<u32>(Inventory.stock("mug").left, FULL)
+            if missing > 0 { Inventory.release("mug", missing) } else { vision.core.log("debug", "nothing to restock") }
+        }
+        vision.queue.CronHandler.on_cron(name)?
+    }
+}

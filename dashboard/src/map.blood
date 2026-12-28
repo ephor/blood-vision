@@ -1,0 +1,148 @@
+namespace panel
+
+const GATE_W: f32 = 108.0
+const GATE_H: f32 = 38.0
+const NODE_HEAD: f32 = 38.0
+const NODE_GAP: f32 = 16.0
+const NODE_MIN: f32 = 190.0
+const NODE_MAX: f32 = 264.0
+const WIRE_MIN: f32 = 56.0
+const LANE_H: f32 = 12.0
+const LINE_H: f32 = 18.0
+/// The advance of a monospaced glyph at 12.5 points, rounded up.
+const MONO_W: f32 = 7.8
+
+fn fits(w: f32) -> u64 { std.num.max<f32>(w / MONO_W, 4.0).to_u64() }
+
+fn base_lines(n: Node, w: f32) -> Vec<str> { if n.base.is_empty() { [] } else { fold(n.base, fits(w - 24.0)) } }
+
+fn row_height(row: str, w: f32) -> f32 { fold(row, fits(w - 32.0)).len().to_f32() * LINE_H + 10.0 }
+
+fn node_height(n: Node, w: f32) -> f32 {
+    if n.kind == Kind.Gate { return GATE_H }
+    if n.kind == Kind.Lane { return LANE_H }
+    let base = base_lines(n, w).len()
+    let height = NODE_HEAD + 8.0 + base.to_f32() * LINE_H + (if base > 0 { 6.0 } else { 0.0 })
+    for row in n.rows { height += row_height(row, w) }
+    height
+}
+
+fn column_height(nodes: Vec<Node>, w: f32) -> f32 {
+    let height: f32 = 0.0
+    for n in nodes { height += node_height(n, w) + NODE_GAP }
+    std.num.max<f32>(height - NODE_GAP, 0.0)
+}
+
+/// Where lines meet each node of a column that is centred in `height`.
+fn ports(nodes: Vec<Node>, w: f32, height: f32) -> Vec<f32> {
+    let y = (height - column_height(nodes, w)) / 2.0
+    let out: Vec<f32> = []
+    for n in nodes {
+        out.push(y + (if n.kind == Kind.Lane { LANE_H } else { NODE_HEAD }) / 2.0)
+        y += node_height(n, w) + NODE_GAP
+    }
+    out
+}
+
+fn mono_lines(p: Look, mut v: ui.View<Msg>, lines: Vec<str>, color: ui.Color) {
+    for i in 0..lines.len() { cell(mut v, "line-$i", lines[i], .Fill, ui.FACE_MONO, color) }
+}
+
+fn node_box(p: Look, mut v: ui.View<Msg>, ix: u64, n: Node, w: f32) {
+    if n.kind == Kind.Lane {
+        v.canvas_static("lane-$ix", ui.Size { w, h: LANE_H }) { mut c => c.line(at(0.0, LANE_H / 2.0), at(w, LANE_H / 2.0), dashes(p)) }
+        return
+    }
+    let (kind, page) = match n.kind {
+        Kind.Gate => (Icon.Globe, Page.Api)
+        Kind.PubSub => (Icon.PubSub, Page.PubSub)
+        Kind.Cron => (Icon.Cron, Page.Cron)
+        Kind.Inner => (Icon.Traces, Page.Traces)
+        _ => (Icon.Api, Page.Api)
+    }
+    let st = v.style(ui.Style { bg: .Some(p.band), hover_bg: .Some(p.ink.with_alpha(0.08)), radius: 8.0, border_w: 1.0, border: .Some(p.line), clip_children: true })
+    v.col_ix(ix, ui.Box { w: pt(w), h: pt(node_height(n, w)), style: st, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.on_click(Msg.Goto { page: page_index(page) })
+        v.row("head", ui.Box { h: pt(NODE_HEAD), gap: 8.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+            icon(mut v, "i", kind, p.dim)
+            cell(mut v, "title", n.title, .Fill, ui.FACE_SEMIBOLD, p.ink)
+        }
+        let base = base_lines(n, w)
+        if !base.is_empty() {
+            v.col("base", ui.Box { pad: ui.Insets { left: 4.0, top: 0.0, right: 4.0, bottom: 6.0 } }) { mut v => mono_lines(p, mut v, base, p.dim) }
+        }
+        for i in 0..n.rows.len() {
+            let line = v.style(ui.Style { bg: .Some(p.card), radius: 5.0, clip_children: true })
+            v.row_ix(i, ui.Box { h: pt(row_height(n.rows[i], w)), pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 4.0 } }) { mut v =>
+                v.col("in", ui.Box { h: .Fill, pad: ui.Insets.xy(8.0, 3.0), style: line }) { mut v =>
+                    mono_lines(p, mut v, fold(n.rows[i], fits(w - 32.0)), p.dim)
+                }
+            }
+        }
+    }
+}
+
+fn dashes(p: Look) -> ui.canvas.StrokeStyle { ui.canvas.StrokeStyle { width: 1.3, ink: p.dim, dash_period: 6.0, dash_duty: 0.5 } }
+
+/// The lines between column `column` and the next. Each source turns at its own place, so that
+/// lines of different sources stay apart.
+fn wires(p: Look, mut v: ui.View<Msg>, g: Graph, column: u64, starts: Vec<f32>, ends: Vec<f32>, w: f32, height: f32) {
+    v.canvas_static("wires-$column", ui.Size { w, h: height }) { mut c =>
+        let solid = ui.canvas.StrokeStyle { width: 1.3, ink: p.dim }
+        for i in 0..g.wires.len() {
+            let wire = g.wires[i]
+            if wire.column != column { continue }
+            let y = starts[wire.from]
+            let end = ends[wire.to]
+            let turn = 14.0 + (w - 34.0) * (wire.from.to_f32() + 1.0) / (starts.len().to_f32() + 1.0)
+            c.line(at(0.0, y), at(turn, y), dashes(p))
+            c.line(at(turn, y), at(turn, end), dashes(p))
+            c.line(at(turn, end), at(if wire.forth { w - 4.0 } else { w }, end), dashes(p))
+            if wire.forth { path(mut c, [w - 9.0, end - 4.0, w - 4.0, end, w - 9.0, end + 4.0], solid) }
+            if wire.back { path(mut c, [9.0, y - 4.0, 4.0, y, 9.0, y + 4.0], solid) }
+        }
+    }
+}
+
+/// The map as columns when they fit, else as a list with the calls in words below it.
+fn architecture(p: Look, m: Model, mut v: ui.View<Msg>, room: f32) {
+    if m.routes.is_empty() {
+        panel(p, mut v, "map", 28.0, NODE_GAP) { mut v => words(mut v, "none", "No services registered. Pass their contracts to vision.serve.", 13.0, 0, p.dim) }
+        return
+    }
+    let g = graph(m)
+    let count = (g.columns.len() - 1).to_f32()
+    let gate = (room - GATE_W - count * WIRE_MIN) / count >= NODE_MIN
+    let lead: f32 = if gate { GATE_W } else { 0.0 }
+    let gaps = if gate { count } else { count - 1.0 }
+    let w = std.num.min<f32>((room - lead - gaps * WIRE_MIN) / count, NODE_MAX)
+    panel(p, mut v, "map", 28.0, NODE_GAP) { mut v =>
+        if w < NODE_MIN && count > 1.0 {
+            for i in 1..g.columns.len() {
+                v.col_ix(i, ui.Box { gap: NODE_GAP }) { mut v =>
+                    for j in 0..g.columns[i].len() { if g.columns[i][j].kind != Kind.Lane { node_box(p, mut v, j, g.columns[i][j], room) } }
+                }
+            }
+            v.col("calls", ui.Box { gap: 8.0 }) { mut v =>
+                let said = call_lines(m.calls)
+                for i in 0..said.len() { v.col_ix(i, ui.Box {}) { mut v => mono_lines(p, mut v, fold(said[i], fits(room)), p.dim) } }
+            }
+            return
+        }
+        let height: f32 = 0.0
+        for column in g.columns { height = std.num.max<f32>(height, column_height(column, w)) }
+        let gap = if gaps > 0.0 { (room - lead - count * w) / gaps } else { 0.0 }
+        v.row("nodes", ui.Box { align: .Center }) { mut v =>
+            for i in 0..g.columns.len() {
+                if i == 0 && !gate { continue }
+                let width = if i == 0 { GATE_W } else { w }
+                v.col_ix(i, ui.Box { w: pt(width), gap: NODE_GAP }) { mut v =>
+                    for j in 0..g.columns[i].len() { node_box(p, mut v, j, g.columns[i][j], width) }
+                }
+                if i + 1 < g.columns.len() {
+                    wires(p, mut v, g, i, ports(g.columns[i], width, height), ports(g.columns[i + 1], w, height), gap, height)
+                }
+            }
+        }
+    }
+}

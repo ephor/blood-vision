@@ -1,0 +1,71 @@
+namespace vision.core
+
+/// Routes shown in the dashboard, grouped by the service that reported them.
+pub shareable service Registry {
+    /// Replaces everything `service` reported before.
+    fn set_routes(service: str, routes: Vec<RouteMeta>)
+    fn routes() -> Vec<RouteMeta>
+}
+
+pub layer Registry.Memory: Registry {
+    let known: std.sync.Shared<std.sync.Mutex<Vec<RouteMeta>>> = std.sync.Shared.new_mutex<Vec<RouteMeta>>([])
+
+    fn set_routes(service: str, routes: Vec<RouteMeta>) {
+        std.sync.Shared.with_mutex(known, { mut list =>
+            let kept = [r.clone() for r in list if r.service != service]
+            for r in routes {
+                let row = r.clone()
+                row.service = service.clone()
+                kept.push(move row)
+            }
+            list = move kept
+        })
+    }
+
+    fn routes() -> Vec<RouteMeta> { std.sync.Shared.with_mutex(known, { list => list.clone() }) }
+}
+
+/// Registers the endpoints of the application's `@derive(http.Api)` service.
+///
+/// @param root the contract of the service that is served, from `Service.Http.contract()`.
+/// @param parts the contracts of the services mounted in it; their endpoints are listed under their own names.
+pub fn register_api(root: http.ApiContract, parts: Vec<http.ApiContract>) needs { Registry } {
+    let own: Vec<RouteMeta> = []
+    let mounted: Vec<Vec<RouteMeta>> = [[] for _ in parts]
+    for ep in root.endpoints {
+        if owner(parts, ep) is .Some(i) { mounted[i].push(route_meta(ep)) } else { own.push(route_meta(ep)) }
+    }
+    Registry.set_routes(root.name, own)
+    for i in 0..parts.len() { Registry.set_routes(parts[i].name, mounted[i]) }
+}
+
+/// The part that declares `ep`, whose path has the mount path in front.
+fn owner(parts: Vec<http.ApiContract>, ep: http.EndpointContract) -> Option<u64> {
+    for i in 0..parts.len() {
+        for own in parts[i].endpoints {
+            let same = own.operation == ep.operation && http.method_name(own.method) == http.method_name(ep.method)
+            if same && (own.path == "/" || ep.path.ends_with(own.path)) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+fn route_meta(ep: http.EndpointContract) -> RouteMeta {
+    RouteMeta {
+        method: http.method_name(ep.method).clone(),
+        path: ep.path.clone(),
+        handler: ep.operation.clone(),
+        summary: ep.summary.clone(),
+        params: [ParamMeta {
+            name: p.wire_name.clone(), location: location_name(p.location), type_name: p.type_name.clone(), required: p.required,
+        } for p in ep.params],
+        response_type: ep.response_type.clone(),
+    }
+}
+
+fn location_name(at: http.ParamIn) -> str {
+    match at {
+        .Path => "path", .Query => "query", .Header => "header", .Cookie => "cookie",
+        .Body => "body", .Form => "form", .RawBody => "raw",
+    }
+}

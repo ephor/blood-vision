@@ -1,0 +1,87 @@
+namespace vision.tests
+
+fn mask(text: str) -> str { vision.core.redact_text(text, vision.core.default_secrets()) }
+
+test "secret keys match by ending, whatever their case and separators" {
+    let names = vision.core.default_secrets()
+    for key in ["password", "userPassword", "X-Api-Key", "client_secret", "accessToken", "Set-Cookie"] {
+        assert vision.core.is_secret(key, names)
+    }
+    for key in ["max_tokens", "name", "secretary", "tokenizer", ""] { assert !vision.core.is_secret(key, names) }
+}
+
+test "free text loses secret values and keeps the rest" {
+    assert mask("login password=hunter2 user=ada") == "login password=[REDACTED] user=ada"
+    assert mask("a=1&access_token=abc.def&b=2") == "a=1&access_token=[REDACTED]&b=2"
+    assert mask(r#"{"api_key": "k 1", "id": 7}"#) == r#"{"api_key": "[REDACTED]", "id": 7}"#
+    assert mask(r#"{"password":"a\"b","id":7}"#) == r#"{"password":"[REDACTED]","id":7}"#
+    assert mask(r#"{\"password\":\"abc\",\"id\":7}"#) == r#"{\"password\":\"[REDACTED]\",\"id\":7}"#
+    assert mask("Authorization: Basic YTpi x\nnext") == "Authorization: [REDACTED]\nnext"
+    assert mask("Cookie: sid=1; theme=dark") == "Cookie: [REDACTED]"
+    assert mask("sent Bearer eyJhbGciOi.x.y ok") == "sent Bearer [REDACTED] ok"
+    assert mask("пароль token=ключ далі") == "пароль token=[REDACTED] далі"
+}
+
+test "ordinary text is left alone, and masking twice changes nothing" {
+    for text in ["", "token", "token=", "the bearer of news", "max_tokens=100", "password", "Привіт, світе", "a\\"] {
+        assert mask(text) == text
+    }
+    let once = mask("password=x token: y Authorization: z")
+    assert mask(once) == once
+}
+
+test "JSON is masked at any depth, numbers and lists included" {
+    let v = std.json.Value.parse(r#"{"user":{"name":"Ada","pwd":1234},"list":[{"token":["a","b"]}],"cvv":null,"n":1}"#)?
+    let out = vision.core.redact(v, vision.core.default_secrets()).encode()
+    assert out == r#"{"user":{"name":"Ada","pwd":"[REDACTED]"},"list":[{"token":"[REDACTED]"}],"cvv":null,"n":1}"#
+}
+
+test "a request's secrets reach neither the store nor the live feed" {
+    let conn = http.ConnId { slot: 0, gen: 1 }
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, vision.core.Dev, http.SseHub.Memory(http.SseHubConfig {}), vision.core.Feed.Memory,
+        Plain, vision.http.Trace,
+    } {
+        assert http.SseHub.subscribe(conn, vision.core.FEED_TOPIC)
+        let body = r#"{"name":"Ada","password":"hunter2","card":{"cvv":"hunter2"}}"#
+        let _ = http.call_req(http.TestReq.get("/ok?token=hunter2&page=2"))
+        let _ = http.call_req(http.TestReq.post("/ok").bearer("hunter2").body_json(body))
+        let _ = http.call_req(http.TestReq.post("/ok").body_text("user=ada&password=hunter2"))
+        let stored = std.json.encode(all_traces())
+        assert all_traces().len() == 3
+        assert !stored.contains("hunter2")
+        assert stored.contains("page=2") && stored.contains("Ada") && stored.contains("user=ada")
+        vision.core.forward_feed()
+        let sent = http.SseHub.drain_pending()
+        assert !sent.is_empty()
+        for event in sent { assert !event.frame.data.contains("hunter2") }
+    }
+}
+
+test "logs, wide events and failed spans are masked too" {
+    provide { Core } {
+        vision.core.Current.begin("GET", "/x", "root", .None)
+        vision.core.log("info", "signed in with password=hunter2")
+        vision.core.add_context("apiKey", "hunter2")
+        vision.core.Current.open_span("call")
+        vision.core.Current.close_span(.Some("refused, token: hunter2"))
+        vision.core.record_trace(vision.core.Current.finish(.Some(500)) ?? fail std.NotFound {})
+        let logs = vision.core.Store.logs(vision.core.LogFilter {})
+        assert logs[0].message == "signed in with password=[REDACTED]"
+        assert !std.json.encode(all_traces()).contains("hunter2")
+        assert all_traces()[0].error() == .Some("refused, token: [REDACTED]")
+    }
+}
+
+test "ingested telemetry is masked, and an app can name its own secrets" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, vision.core.Dev, vision.core.Settings.WithSecrets(["iban"]),
+        vision.core.Feed.None, Plain, vision.http.Ingest(""),
+    } {
+        let batch = r#"{"traces":[{"id":"t","timestamp":1,"method":"GET","path":"/a?token=hunter2","metadata":{"iban":"hunter2"},"spans":[{"id":"s","traceId":"t","name":"db","startTime":1,"events":[{"name":"e","timestamp":1,"attributes":{"secret":"hunter2"}}]}]}],"logs":[{"id":"l","timestamp":1,"level":"error","message":"iban=hunter2","stack":"at login(password=hunter2)","context":{"jwt":"hunter2"}}]}"#
+        assert http.call_req(http.TestReq.post("/_vision/ingest").body_json(batch)).status == 202
+        assert all_traces().len() == 1
+        assert !std.json.encode(all_traces()).contains("hunter2")
+        assert !std.json.encode(vision.core.Store.logs(vision.core.LogFilter {})).contains("hunter2")
+    }
+}

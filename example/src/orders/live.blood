@@ -1,0 +1,34 @@
+namespace app.orders
+
+const PRICE_CENTS: u64 = 1200
+
+/// Calls the other services through their interfaces. What only follows from an order, such as
+/// the mail and the receipt, listens to the event.
+pub layer Orders.Live: Orders needs {
+    vision.Telemetry, vision.queue.Events, app.Ids, app.inventory.Inventory, app.payments.Payments,
+} {
+    fn create(input: CreateOrder) -> Order fails {
+        vision.http.ValidationError, app.inventory.OutOfStock, app.payments.Declined, vision.queue.QueueError,
+    } {
+        vision.http.email("email", input.email)?
+        if input.quantity == 0 { fail vision.http.invalid("quantity", "must be at least 1") }
+        vision.core.span("orders.create", { => place(input)? })?
+    }
+}
+
+fn place(input: CreateOrder) -> Order needs {
+    vision.Telemetry, vision.queue.Events, app.Ids, app.inventory.Inventory, app.payments.Payments,
+} fails { app.inventory.OutOfStock, app.payments.Declined, vision.queue.QueueError } {
+    vision.core.log("info", "new order: ${input.quantity} of ${input.sku}")
+    let _ = app.inventory.Inventory.reserve(input.sku, input.quantity)?
+    errdefer app.inventory.Inventory.release(input.sku, input.quantity)
+    let charge = app.payments.Payments.charge(input.email, input.quantity.to_u64() * PRICE_CENTS)?
+    let order = Order {
+        id: app.Ids.next("o"), email: input.email.clone(), sku: input.sku.clone(),
+        quantity: input.quantity, charge_id: charge.id.clone(),
+    }
+    vision.core.add_context("order", order)
+    let _ = vision.queue.emit(CREATED, order)?
+    vision.core.log("info", "order ${order.id} is placed")
+    order
+}

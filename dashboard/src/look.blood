@@ -1,0 +1,87 @@
+namespace panel
+
+/// The colours of one theme.
+@derive(Copy)
+pub struct Look {
+    pub ink: ui.Color, pub dim: ui.Color, pub line: ui.Color,
+    pub ground: ui.Color, pub side: ui.Color, pub card: ui.Color, pub band: ui.Color, pub well: ui.Color,
+    pub accent: ui.Color, pub blue: ui.Color, pub green: ui.Color, pub amber: ui.Color, pub red: ui.Color, pub violet: ui.Color,
+}
+
+fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+pub fn look(dark: bool) -> Look {
+    if dark {
+        return Look {
+            ink: rgb(0xededee), dim: rgb(0x94949b), line: rgb(0x2a2a2f),
+            ground: rgb(0x0f0f11), side: rgb(0x151518), card: rgb(0x17171a), band: rgb(0x1c1c20), well: rgb(0x0b0b0d),
+            accent: rgb(0xe5344a), blue: rgb(0x6cb0f5), green: rgb(0x55c98e), amber: rgb(0xe5b04c), red: rgb(0xf4707f), violet: rgb(0xb29af0),
+        }
+    }
+    Look {
+        ink: rgb(0x111113), dim: rgb(0x6b6b72), line: rgb(0xe3e3e6),
+        ground: rgb(0xffffff), side: rgb(0xfafafa), card: rgb(0xffffff), band: rgb(0xf7f7f8), well: rgb(0xf7f7f8),
+        accent: rgb(0xc8102e), blue: rgb(0x1769b5), green: rgb(0x1b7f4b), amber: rgb(0x9a6300), red: rgb(0xc4283b), violet: rgb(0x6b46c1),
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Icon { Home, Api, Traces, Logs, PubSub, Cron, Globe, Arrow }
+
+const ICON: f32 = 16.0
+const TURN: f32 = 6.2832
+
+fn at(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
+
+/// Joined lines through the points `[x0, y0, x1, y1, ...]`.
+fn path(mut c: ui.canvas.Ctx, xy: [f32], st: ui.canvas.StrokeStyle) {
+    let i: u64 = 0
+    while i + 3 < xy.len() {
+        c.line(at(xy[i], xy[i + 1]), at(xy[i + 2], xy[i + 3]), st)
+        i += 2
+    }
+}
+
+/// Draws `kind` in a 16-point square.
+fn icon(mut v: ui.View<Msg>, key: str, kind: Icon, color: ui.Color) {
+    let st = ui.canvas.StrokeStyle { width: 1.4, ink: color }
+    v.canvas_static(key, ui.Size { w: ICON, h: ICON }) { mut c =>
+        match kind {
+            Icon.Home => {
+                path(mut c, [1.5, 7.5, 8.0, 2.0, 14.5, 7.5], st)
+                path(mut c, [3.5, 6.0, 3.5, 13.8, 12.5, 13.8, 12.5, 6.0], st)
+            }
+            Icon.Api => {
+                path(mut c, [5.5, 3.5, 1.5, 8.0, 5.5, 12.5], st)
+                path(mut c, [10.5, 3.5, 14.5, 8.0, 10.5, 12.5], st)
+            }
+            Icon.Traces => path(mut c, [1.0, 8.0, 4.0, 8.0, 6.2, 2.8, 9.8, 13.2, 12.0, 8.0, 15.0, 8.0], st)
+            Icon.Logs => {
+                path(mut c, [2.5, 4.0, 13.5, 4.0], st)
+                path(mut c, [2.5, 8.0, 13.5, 8.0], st)
+                path(mut c, [2.5, 12.0, 9.0, 12.0], st)
+            }
+            Icon.PubSub => {
+                c.arc(at(8.0, 8.0), 1.4, 0.0, TURN, st)
+                for r in [4.2f32, 6.8] {
+                    c.arc(at(8.0, 8.0), r, -0.8, 0.8, st)
+                    c.arc(at(8.0, 8.0), r, 2.34, 3.94, st)
+                }
+            }
+            Icon.Cron => {
+                c.arc(at(8.0, 8.0), 6.2, 0.0, TURN, st)
+                path(mut c, [8.0, 4.3, 8.0, 8.0, 10.6, 9.6], st)
+            }
+            Icon.Globe => {
+                c.arc(at(8.0, 8.0), 6.0, 0.0, TURN, st)
+                path(mut c, [2.0, 8.0, 14.0, 8.0], st)
+                c.quad_bezier(at(8.0, 2.0), at(2.6, 8.0), at(8.0, 14.0), st)
+                c.quad_bezier(at(8.0, 2.0), at(13.4, 8.0), at(8.0, 14.0), st)
+            }
+            Icon.Arrow => {
+                path(mut c, [3.0, 8.0, 12.5, 8.0], st)
+                path(mut c, [8.8, 4.3, 12.5, 8.0, 8.8, 11.7], st)
+            }
+        }
+    }
+}

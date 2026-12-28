@@ -1,0 +1,39 @@
+namespace vision.http
+
+/// An input the application refuses. The answer is a 422 that names the field.
+@derive(Show)
+pub struct ValidationError {
+    pub field: str,
+    pub message: str,
+}
+
+const VALIDATION: str = "validation"
+
+/// The failure to raise for `field`; it is noted on the trace, where `ErrorHandler` finds it.
+pub fn invalid(field: str, message: str) -> ValidationError needs { vision.core.Current } {
+    let note = vision.core.with_member(.None, "field", .Str { value: field.clone() })
+    vision.core.Current.annotate(VALIDATION, vision.core.with_member(.Some(move note), "message", .Str { value: message.clone() }))
+    ValidationError { field: field.clone(), message: message.clone() }
+}
+
+pub fn non_empty(field: str, value: str) needs { vision.core.Current } fails { ValidationError } {
+    if value.trim().len() == 0 {
+        fail invalid(field, "must not be empty")
+    }
+}
+
+pub fn min_len(field: str, value: str, min: u64) needs { vision.core.Current } fails { ValidationError } {
+    if value.len() < min {
+        fail invalid(field, "length must be at least ${min}")
+    }
+}
+
+pub fn email(field: str, value: str) needs { vision.core.Current } fails { ValidationError } {
+    if !value.contains("@") || !value.contains(".") {
+        fail invalid(field, "must be a valid email address")
+    }
+}
+
+impl http.Status for ValidationError {
+    fn status(_e: Self) -> u16 { 422 }
+}
