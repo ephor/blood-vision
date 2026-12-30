@@ -242,3 +242,7 @@ Grant { via: ["vision.otlp", "otel.http", "log"], caps: [.Clock, .Env, .Fs, .Std
 - CPU and memory on the overview come from `ps`. Where there is none, as in a minimal container, the card is hidden. Blood offers these figures only to packages with FFI rights, which every user would have to grant.
 - The interface is painted on a canvas. Screen readers get its buttons and fields and a text version of the open page, not the visual structure.
 - The dashboard has no login; it listens on loopback only.
+
+## License
+
+MIT, see `LICENSE`. The embedded dashboard contains code from Blood: `THIRD-PARTY-NOTICES.md`.
