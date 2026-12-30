@@ -9,7 +9,7 @@
 | `layer_service_mismatch ... shareable` | A `shareable service` cannot stand on one that is not, such as `sql.Db`. Drop `shareable` from your service. |
 | `unsigned_dep` with no line that explains it | A call in a layer's method does not infer. Move the bodies into plain functions one at a time. |
 | `does not resolve to a workspace member` | Add the package to `members` in `workspace.blood`. |
-| `UseUninit` from `blood build` alone | `all { }` over services whose layers take plain parameters, in 0.0.25. Use `scope` with `fork`, as `vision/src/serve.blood` does. |
+| `UseUninit` from `blood build` alone | `all { }` over services whose layers take plain parameters, up to 0.0.26. Use `scope` with `fork`, as `vision/src/serve.blood` does. |
 | `command not found: blood` in a service manager | `PATH="$HOME/.blood/bin:$PATH" blood run ...` |
 | A package is missing from the cache | `blood pkg fetch` |
 | A layer with parameters is refused inside a `bundle` | Put it in `provide` next to the bundle. |

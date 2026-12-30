@@ -1,0 +1,43 @@
+namespace vision.otlp
+
+test "OTLP export keeps parent links and posts queued traces on flush" {
+    let t = vision.core.Trace {
+        id: "nanoid-1", timestamp: 1000, method: "GET", path: "/a", status_code: .Some(200),
+        spans: [
+            vision.core.Span { id: "root", trace_id: "nanoid-1", name: "http.request", start_time: 1000, end_time: .Some(1010) },
+            vision.core.Span { id: "kid", trace_id: "nanoid-1", parent_id: .Some("root"), name: "db", start_time: 1002, end_time: .Some(1004) },
+        ],
+    }
+    let spans = to_spans(t)
+    assert spans.len() == 2
+    assert spans[1].parent_span_id == .Some(spans[0].context.span.span_id)
+    assert spans[0].context.span.trace_id == spans[1].context.span.trace_id
+    assert spans[0].end_time_unix_nano == 1_010_000_000
+
+    provide { std.sys.Clock.Test, vision.core.Settings.Dev, http.Client.Stub(.empty()) } {
+        provide { Exporter("http://127.0.0.1:4318/v1/traces") } {
+            http.ClientStubCtrl.on_post("/v1/traces", 200, "")
+            vision.core.Exporter.export(t)
+            vision.core.Exporter.flush()
+            assert vision.core.Exporter.dropped() == 0
+        }
+        provide { Exporter("http://127.0.0.1:4318/elsewhere") } {
+            vision.core.Exporter.export(t)
+            vision.core.Exporter.flush()
+            assert vision.core.Exporter.dropped() == 1
+        }
+    }
+}
+
+test "exported spans keep fractions of a millisecond, numbers and a remote parent" {
+    let attributes = vision.core.with_member(.None, "http.status_code", std.json.Value.from_u64(201))
+    let t = vision.core.Trace {
+        id: "4bf92f3577b34da6a3ce929d0e0e4736", timestamp: 1, method: "GET", path: "/", spans: [vision.core.Span {
+            id: "00f067aa0ba902b7", trace_id: "", parent_id: .Some("b7ad6b7169203331"), name: "root", start_time: 1,
+            duration: .Some(0.25), attributes: .Some(move attributes),
+        }],
+    }
+    let span = to_spans(t)[0].clone()
+    assert span.end_time_unix_nano - span.start_time_unix_nano == 250_000
+    assert span.kind == otel.SpanKind.Server && span.attributes == [otel.Attribute.int("http.status_code", 201)]
+}

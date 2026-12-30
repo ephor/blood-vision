@@ -1,0 +1,13 @@
+/// Sends Blood Vision's traces to an OpenTelemetry collector over HTTP. A package of its own, so that
+/// a service without a collector does not have to approve what `otel.http` depends on.
+Package {
+    name: "vision.otlp"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "vision", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Random] }
+        Dep { name: "otel.http", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+    ]
+}

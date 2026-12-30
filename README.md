@@ -2,7 +2,7 @@
 
 A backend framework for [Blood](https://github.com/anomalyco/blood) with built-in observability: request traces, wide events, logs, OTLP export, queues, cron, lifecycle hooks, HTTP middleware and a self-hosted dashboard written in Blood's own `ui` and compiled to WebAssembly. The developer experience follows Elysia.
 
-Status: early, on Blood 0.0.25 (pre-alpha). Storage and queues live in memory or in SQLite.
+Status: early, on Blood 0.0.26 (pre-alpha). Storage and queues live in memory or in SQLite.
 
 ## A new service
 
@@ -14,13 +14,13 @@ Package {
     entry: "shop.main"
     deps: [
         Dep {
-            name: "vision", source: .Git { url: "https://github.com/ephor/blood-vision.git", tag: "v0.1.0", path: "vision" },
+            name: "vision", source: .Git { url: "https://github.com/ephor/blood-vision.git", tag: "v0.2.0", path: "vision" },
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio],
         }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
-        Grant { via: ["vision", "otel"], caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["vision", "otel"], caps: [.Clock, .Env, .Random] }
         Grant { via: ["vision", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
@@ -127,6 +127,7 @@ blood run app.main
 - `vision/src/queue/`: `Events` and `Cron` with `Memory` layers, and the worker that runs them.
 - `vision/src/dashboard/`: the JSON API, the SSE stream and the server for the interface, which is embedded in `embedded.blood`.
 - `sqlite/`: the package `vision.sqlite`, with `Store` and `Events` kept in a SQLite file.
+- `otlp/`: the package `vision.otlp`, which sends traces to an OpenTelemetry collector.
 - `dashboard/`: the source of the interface, a separate package on `ui.web`.
 - `example/`: a complete application, for local work and for production.
 - `skills/`: the skill for coding agents.
@@ -213,20 +214,26 @@ The build needs `wasm-ld`: `brew install lld`, or point `BLOOD_WASM_LD` at one, 
 
 - `vision.core.Settings.Of(name, max_traces, max_logs)`.
 - `vision.sqlite.Store` and `vision.sqlite.Events` over `sql.sqlite.Open(path, .{})`. They make their own tables, all starting with `vision_`. An event leaves the file only when it is handled or out of attempts, so one that a crash interrupted is delivered again after five minutes: handlers must cope with a repeat.
-- `vision.core.Exporter.Otlp(url)`, which sends protobuf over HTTP and needs an `http.Client`. The default client refuses `http://` and private addresses. Traces that cannot be delivered are dropped and counted in `droppedExports` of `/api/status`.
+- `vision.otlp.Exporter(url)`, which sends protobuf over HTTP and needs an `http.Client`. The default client refuses `http://` and private addresses. Traces that cannot be delivered are dropped and counted in `droppedExports` of `/api/status`.
 
-`vision.sqlite` is a package of its own:
+`vision.sqlite` and `vision.otlp` are packages of their own:
 
 ```blood
 // in deps
 Dep {
-    name: "vision.sqlite", source: .Git { url: "https://github.com/ephor/blood-vision.git", tag: "v0.1.0", path: "sqlite" },
+    name: "vision.sqlite", source: .Git { url: "https://github.com/ephor/blood-vision.git", tag: "v0.2.0", path: "sqlite" },
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio],
+}
+Dep {
+    name: "vision.otlp", source: .Git { url: "https://github.com/ephor/blood-vision.git", tag: "v0.2.0", path: "otlp" },
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio],
 }
 Dep { name: "sql", source: .Blood, caps: [.Clock] }
 Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
 // in grants
 Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+Grant { via: ["vision.otlp", "otel.http"], caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+Grant { via: ["vision.otlp", "otel.http", "log"], caps: [.Clock, .Env, .Fs, .Stdio] }
 ```
 
 ## Known gaps

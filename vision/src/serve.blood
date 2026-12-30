@@ -35,7 +35,7 @@ pub fn serve(root: http.ApiContract, parts: Vec<http.ApiContract>) needs {
     std.sys.Stdio.eprintln("api        http://localhost:$port")
     let dashboard_port = vision.dashboard.port()
     std.sys.Stdio.eprintln("dashboard  http://localhost:$dashboard_port")
-    // Not `all`: Blood 0.0.25 fails to build it when a provided layer takes a plain parameter.
+    // Not `all`: Blood 0.0.26 fails to build it when a provided layer takes a plain parameter.
     scope {
         let page = fork { serve_dashboard(dashboard_port, port) }
         let jobs = fork { vision.queue.run(500) }

@@ -1,8 +1,9 @@
-/// The library, its SQLite storage, and the example. `dashboard/` is built on its own.
+/// The library, its SQLite storage, its OTLP export, and the example. `dashboard/` is built on its own.
 Workspace {
-    members: ["vision", "sqlite", "example"]
+    members: ["vision", "sqlite", "otlp", "example"]
     grants: [
         Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+        Grant { via: ["otel.http", "log"], caps: [.Clock, .Env, .Fs, .Stdio] }
         Grant { via: ["http", "tls"], caps: [.Fs] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]

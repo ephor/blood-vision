@@ -8,9 +8,9 @@
 | Telemetry | `vision.sqlite.Store`, or `vision.core.Store.Memory` |
 | Events | `vision.sqlite.Events`, or `vision.queue.Events.Memory` (lost on restart) |
 | Output | `vision.core.Feed.Console` prints requests, jobs and logs to stdout; leave it out for silence |
-| Export | `vision.core.Exporter.Otlp(url)` beside an `http.Client`, or `vision.core.Exporter.Noop` |
+| Export | `vision.otlp.Exporter(url)` beside an `http.Client`, or `vision.core.Exporter.Noop` |
 
-- The SQLite layers need `sql.sqlite.Open(path, .{})` in the same `provide`, and the packages `vision.sqlite`, `sql` and `sql.sqlite` (the lines are under "Production" in `README.md`). The application may use the same `sql.Db` for its own tables; the framework's start with `vision_`.
+- The SQLite layers need `sql.sqlite.Open(path, .{})` in the same `provide`, and the packages `vision.sqlite`, `sql` and `sql.sqlite`; `vision.otlp.Exporter` needs the package `vision.otlp` (the lines are under "Production" in `README.md`). The application may use the same `sql.Db` for its own tables; the framework's start with `vision_`.
 - `http.Client` refuses `http://` and private addresses by default, and a collector is usually both. Allow them with `http.ClientReactorConfig { allow_http: true, allow_private_ips: true }` only when it is.
 - Resolve settings from `std.sys.Env` in `main`, in an outer `provide { std.sys.Host, ... }`, and pass them to the layers as arguments.
 - The dashboard has no login. Reach it through a tunnel; leave the port closed.

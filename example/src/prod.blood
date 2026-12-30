@@ -14,7 +14,7 @@ pub fn main() fails {
         let client = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
         provide {
             vision.Prod, vision.core.Feed.Console, vision.core.Settings.Of("example", 20_000, 100_000), sql.sqlite.Open(file, .{}),
-            vision.sqlite.Store, vision.sqlite.Events, http.Client.Reactor(client), vision.core.Exporter.Otlp(move collector),
+            vision.sqlite.Store, vision.sqlite.Events, http.Client.Reactor(client), vision.otlp.Exporter(move collector),
             app.Services, app.Shop.Http.App,
             vision.http.ErrorHandler, vision.http.Trace,
         } {
