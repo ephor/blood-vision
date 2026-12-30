@@ -1,6 +1,12 @@
+<img src="docs/logo.svg" width="96" alt="">
+
 # Blood Vision
 
 A backend framework for [Blood](https://github.com/anomalyco/blood) with built-in observability: request traces, wide events, logs, OTLP export, queues, cron, lifecycle hooks, HTTP middleware and a self-hosted dashboard written in Blood's own `ui` and compiled to WebAssembly. The developer experience follows Elysia.
+
+![The overview: a map of the services of a shop, drawn from its traces, and the latest requests](docs/overview.png)
+
+![A trace of one order: spans of three services and the wide event](docs/trace.png)
 
 Status: early, on Blood 0.0.26 (pre-alpha). Storage and queues live in memory or in SQLite.
 
@@ -14,7 +20,7 @@ Package {
     entry: "shop.main"
     deps: [
         Dep {
-            name: "vision", source: .Git { url: "https://github.com/ephor/blood-vision.git", tag: "v0.2.0", path: "vision" },
+            name: "vision", source: .Git { url: "https://github.com/ephor/blood-vision.git", tag: "v0.2.1", path: "vision" },
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio],
         }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -221,11 +227,11 @@ The build needs `wasm-ld`: `brew install lld`, or point `BLOOD_WASM_LD` at one, 
 ```blood
 // in deps
 Dep {
-    name: "vision.sqlite", source: .Git { url: "https://github.com/ephor/blood-vision.git", tag: "v0.2.0", path: "sqlite" },
+    name: "vision.sqlite", source: .Git { url: "https://github.com/ephor/blood-vision.git", tag: "v0.2.1", path: "sqlite" },
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio],
 }
 Dep {
-    name: "vision.otlp", source: .Git { url: "https://github.com/ephor/blood-vision.git", tag: "v0.2.0", path: "otlp" },
+    name: "vision.otlp", source: .Git { url: "https://github.com/ephor/blood-vision.git", tag: "v0.2.1", path: "otlp" },
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio],
 }
 Dep { name: "sql", source: .Blood, caps: [.Clock] }

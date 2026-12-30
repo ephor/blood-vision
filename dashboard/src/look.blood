@@ -85,3 +85,15 @@ fn icon(mut v: ui.View<Msg>, key: str, kind: Icon, color: ui.Color) {
         }
     }
 }
+
+/// The mark of Blood Vision, `docs/logo.svg`, on a 20-point square: an eye with a drop for a pupil.
+fn logo(mut v: ui.View<Msg>, key: str, color: ui.Color) {
+    v.canvas_static(key, ui.Size { w: 20.0, h: 20.0 }) { mut c =>
+        let lid = ui.canvas.StrokeStyle { width: 1.8, ink: color }
+        c.quad_bezier(at(1.1, 10.0), at(10.0, -1.2), at(18.9, 10.0), lid)
+        c.quad_bezier(at(1.1, 10.0), at(10.0, 21.2), at(18.9, 10.0), lid)
+        c.arc(at(10.0, 11.1), 1.3, 0.0, TURN, ui.canvas.StrokeStyle { width: 2.6, ink: color })
+        path(mut c, [8.3, 10.0, 10.0, 7.2, 11.7, 10.0], ui.canvas.StrokeStyle { width: 1.4, ink: color })
+        path(mut c, [10.0, 8.2, 10.0, 11.0], ui.canvas.StrokeStyle { width: 2.2, ink: color })
+    }
+}

@@ -17,6 +17,8 @@ pub struct Span {
     pub start_time: u64,
     pub end_time: Option<u64> = .None,
     pub duration: Option<f64> = .None,
+    /// Milliseconds from the start of the trace, with the fraction that `start_time` lacks.
+    pub offset: Option<f64> = .None,
     pub attributes: Option<std.json.Value> = .None,
     pub events: Vec<SpanEvent> = [],
 }

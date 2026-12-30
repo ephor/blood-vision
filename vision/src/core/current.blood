@@ -3,6 +3,8 @@ namespace vision.core
 /// Where one thread works in a trace: the spans it has open, innermost last.
 struct Place {
     trace: u64,
+    /// When the trace began, on the monotonic clock.
+    origin_ns: u64,
     open: Vec<u64>,
     began_ns: Vec<u64>,
 }
@@ -15,7 +17,7 @@ struct Recording {
 }
 
 /// A place in a running trace to continue from in a `fork`.
-pub struct TracePoint { trace: u64, span: u64 }
+pub struct TracePoint { trace: u64, span: u64, origin_ns: u64 }
 
 /// The trace being recorded on this thread. A `fork` runs elsewhere: carry the trace over with
 /// [[here]] and [[in_trace]].
@@ -134,6 +136,7 @@ pub layer Current.Memory: Current needs { std.sys.Clock, std.sys.Random } fails 
             parent_id: if parent is .Some(p) { .Some(p.span_id.to_hex()) } else { .None },
             name: root.clone(),
             start_time: now,
+            offset: .Some(0.0),
         }
         let trace = Trace { id: move id, timestamp: now, method: method.clone(), path: path.clone(), spans: [move span] }
         let began = mono_ns()
@@ -141,7 +144,7 @@ pub layer Current.Memory: Current needs { std.sys.Clock, std.sys.Random } fails 
             let key = r.next
             r.next += 1
             r.traces.insert(key, trace.clone())
-            r.push_place(Place { trace: key, open: [0], began_ns: [began] })
+            r.push_place(Place { trace: key, origin_ns: began, open: [0], began_ns: [began] })
         })
     }
 
@@ -154,7 +157,10 @@ pub layer Current.Memory: Current needs { std.sys.Clock, std.sys.Random } fails 
             let id = t.id.clone()
             p.open.push(t.spans.len())
             p.began_ns.push(began)
-            t.spans.push(Span { id: span_id.to_hex(), trace_id: move id, parent_id: move parent, name: name.clone(), start_time: now })
+            t.spans.push(Span {
+                id: span_id.to_hex(), trace_id: move id, parent_id: move parent, name: name.clone(), start_time: now,
+                offset: .Some((began - p.origin_ns).to_f64() / 1_000_000.0),
+            })
         })
     }
 
@@ -199,14 +205,14 @@ pub layer Current.Memory: Current needs { std.sys.Clock, std.sys.Random } fails 
     fn point() -> Option<TracePoint> {
         let found: Option<TracePoint> = .None
         with_place(state, { mut _t, mut p =>
-            if !p.open.is_empty() { found = .Some(TracePoint { trace: p.trace, span: p.open[p.open.len() - 1] }) }
+            if !p.open.is_empty() { found = .Some(TracePoint { trace: p.trace, span: p.open[p.open.len() - 1], origin_ns: p.origin_ns }) }
         })
         found
     }
 
     fn enter(point: TracePoint) {
         let began = mono_ns()
-        std.sync.Shared.with_mutex(state, { mut r => r.push_place(Place { trace: point.trace, open: [point.span], began_ns: [began] }) })
+        std.sync.Shared.with_mutex(state, { mut r => r.push_place(Place { trace: point.trace, origin_ns: point.origin_ns, open: [point.span], began_ns: [began] }) })
     }
 
     fn leave() { std.sync.Shared.with_mutex(state, { mut r => let _ = r.pop_place() }) }

@@ -261,7 +261,6 @@ fn name_width(t: Trace, cap: f32) -> f32 {
 }
 
 fn trace_detail(p: Look, m: Model, t: Trace, mut v: ui.View<Msg>) {
-    let total = std.num.max<f64>(t.duration ?? 0.0, 0.01)
     v.row("title", ui.Box { gap: 10.0, align: .Center }) { mut v =>
         method_word(p, mut v, t.method, t.method.len())
         words(mut v, "path", t.path, 16.0, ui.FACE_MONO, p.ink)
@@ -280,9 +279,7 @@ fn trace_detail(p: Look, m: Model, t: Trace, mut v: ui.View<Msg>) {
         v.col("rows", ui.Box { gap: 2.0 }) { mut v =>
             for i in 0..t.spans.len() {
                 let s = t.spans[i]
-                let began = if s.start_time > t.timestamp { (s.start_time - t.timestamp).to_f64() } else { 0.0 }
-                let left = std.num.min<f64>(began / total, 0.99)
-                let share = std.num.min<f64>((s.duration ?? 0.0) / total, 1.0 - left)
+                let (left, share) = bar_of(t, s)
                 list_row(p, mut v, i, i == m.span, 30.0, Msg.PickSpan { index: i }) { mut v =>
                     v.spacer("depth", pt(depth(t, i).to_f32() * 12.0), .Fill)
                     cell(mut v, "name", s.name, pt(name_w - depth(t, i).to_f32() * 12.0), ui.FACE_MONO, p.ink)
@@ -303,6 +300,15 @@ fn trace_detail(p: Look, m: Model, t: Trace, mut v: ui.View<Msg>) {
     }
     heading(p, mut v, "logs-title", "Logs")
     span_logs(p, mut v, log_groups(t), m.tz_minutes)
+}
+
+/// Where the bar of `s` starts and how long it is, as shares of the trace. Without an `offset` the
+/// start is only known to the millisecond, so the bar is moved left until it fits.
+fn bar_of(t: Trace, s: Span) -> (f64, f64) {
+    let total = std.num.max<f64>(t.duration ?? 0.0, 0.01)
+    let share = std.num.min<f64>((s.duration ?? 0.0) / total, 1.0)
+    let whole = if s.start_time > t.timestamp { (s.start_time - t.timestamp).to_f64() } else { 0.0 }
+    (std.num.min<f64>((s.offset ?? whole) / total, 1.0 - share), share)
 }
 
 fn waterfall(p: Look, mut v: ui.View<Msg>, track: f32, left: f32, share: f32, color: ui.Color) {
@@ -443,8 +449,7 @@ fn nav(p: Look, m: Model, mut v: ui.View<Msg>) {
     }
     v.col("nav", ui.Box { w: pt(NAV), h: .Fill, gap: 2.0, pad: ui.Insets.all(12.0), style: st }) { mut v =>
         v.row("brand", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 4.0 } }) { mut v =>
-            let mark = v.style(ui.Style { bg: .Some(p.accent), radius: 5.0 })
-            v.rect("mark", ui.Box { w: pt(18.0), h: pt(18.0), style: mark })
+            logo(mut v, "mark", p.accent)
             let name = v.style(ui.Style { font: font(m.status.name, 14.0, ui.FACE_SEMIBOLD), color: .Some(p.ink) })
             v.text_box("name", m.status.name, .Fill, pt(20.0), name)
         }

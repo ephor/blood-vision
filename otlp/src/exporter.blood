@@ -89,7 +89,8 @@ pub fn to_spans(t: vision.core.Trace) -> Vec<otel.SpanData> {
         let .Some(span_id) = to_span_id(s.id) else { continue }
         // The parent of the first span is in another service when the caller sent a `traceparent`.
         let is_root = out.is_empty()
-        let began = std.u64.saturating_mul(s.start_time, 1_000_000)
+        let began = if s.offset is .Some(ms) { std.u64.saturating_add(std.u64.saturating_mul(t.timestamp, 1_000_000), (ms * 1_000_000.0).to_u64()) }
+            else { std.u64.saturating_mul(s.start_time, 1_000_000) }
         let lasted = if s.duration is .Some(ms) { (ms * 1_000_000.0).to_u64() }
             else { std.u64.saturating_mul(std.u64.saturating_sub(s.end_time ?? 0, s.start_time), 1_000_000) }
         out.push(otel.SpanData {

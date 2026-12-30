@@ -99,6 +99,7 @@ pub struct Span {
     pub name: str,
     pub start_time: u64,
     pub duration: Option<f64> = .None,
+    pub offset: Option<f64> = .None,
     pub attributes: Option<std.json.Value> = .None,
 }
 

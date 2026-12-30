@@ -41,3 +41,12 @@ test "exported spans keep fractions of a millisecond, numbers and a remote paren
     assert span.end_time_unix_nano - span.start_time_unix_nano == 250_000
     assert span.kind == otel.SpanKind.Server && span.attributes == [otel.Attribute.int("http.status_code", 201)]
 }
+
+test "an exact offset sets the exported start below a millisecond" {
+    let t = vision.core.Trace {
+        id: "4bf92f3577b34da6a3ce929d0e0e4736", timestamp: 3, method: "GET", path: "/", spans: [vision.core.Span {
+            id: "00f067aa0ba902b7", trace_id: "", name: "db", start_time: 4, duration: .Some(0.25), offset: .Some(0.5),
+        }],
+    }
+    assert to_spans(t)[0].start_time_unix_nano == 3_500_000
+}
